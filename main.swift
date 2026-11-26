@@ -701,6 +701,8 @@ private let kTagMfluxLoraPaths  = 107  // MFLUXIBLE_LORA_PATHS
 private let kTagMfluxLoraScales = 108  // MFLUXIBLE_LORA_SCALES
 private let kTagMfluxPort       = 109  // MFLUXIBLE_PORT
 private let kTagMfluxOutputDir  = 110  // MFLUXIBLE_OUTPUT_DIR
+private let kTagMfluxCacheLimit = 111  // MFLUXIBLE_MLX_CACHE_LIMIT_MB（MLX 计算结果缓存上限）
+private let kTagMfluxWiredLimit = 112  // MFLUXIBLE_MLX_WIRED_LIMIT_MB（MLX wired 锁定内存上限）
 
 /// mfluxible 的模型清单探测脚本（Python，跑在引擎自带 venv 里）。
 ///
@@ -1053,6 +1055,27 @@ private var mfluxibleLogPath: String {
 /// 当前引擎的日志路径（启动重定向 / View runtime log / About 共用这一份真相）
 private var engineLogOutPath: String { activeEngine == .mfluxible ? mfluxibleLogPath : logOutPath }
 private var engineLogErrPath: String { activeEngine == .mfluxible ? mfluxibleLogPath : logErrPath }
+
+/// 往当前引擎的日志追加一行 App 自己的话（带时间戳）。
+///
+/// 为什么需要它：引擎的 stdout/stderr 由 posix_spawn 直接重定向进这个文件，
+/// 但"我们决定不注入某个非法 env"这类判断只发生在 App 侧 —— 不写进去的话，
+/// 用户只会看到服务用默认值起来了，永远不知道自己填的数被忽略了。
+/// 追加而非重写：start() 里 createFile 已经先做过一次截断，这里必须用
+/// FileHandle 定位到末尾，否则会把引擎刚写的启动输出抹掉。
+private func appendEngineLog(_ line: String) {
+    let path = engineLogErrPath
+    let fm = FileManager.default
+    try? fm.createDirectory(at: URL(fileURLWithPath: path).deletingLastPathComponent(),
+                            withIntermediateDirectories: true)
+    if !fm.fileExists(atPath: path) { fm.createFile(atPath: path, contents: nil) }
+    let fmt = DateFormatter()
+    fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    let text = "[\(fmt.string(from: Date()))] \(line)\n"
+    guard let h = FileHandle(forWritingAtPath: path) else { return }
+    defer { try? h.close() }
+    do { try h.seekToEnd(); h.write(Data(text.utf8)) } catch { /* 日志写不进去不该拖垮启动 */ }
+}
 
 /// 用户手动指定的模型目录（空 = 自动发现）。
 /// 下面的路径变量和 Service 一样是全局的、拿不到 AppDelegate 的 cfg，
@@ -1767,6 +1790,22 @@ struct MfluxibleConfig: Codable {
     var host: String = "127.0.0.1"
     /// 生成图片落盘目录。留空 = 不注入，用引擎默认 ~/Pictures/mfluxible。
     var outputDir: String = ""
+    /// MFLUXIBLE_MLX_CACHE_LIMIT_MB —— MLX **计算结果缓存**上限（MB）。
+    /// 留空 = 不注入 = 引擎自己的内置默认 **1024**（所以留空≠无上限，前端也不要硬填 1024，
+    /// 那会剥夺用户"用引擎默认"的选择权）。字面量 "none" = 改用 MLX 自己的（近乎无上限）默认。
+    /// 引擎源码实测（mfluxible 0.9.3 engine.py:105-120）：不设上限时缓存会长到 8.6GB 叠在
+    /// 10.1GB 权重之上，机器开始颠簸后生成从 6.9s 劣化到 104.6s；封顶 1GB 后同三次生成
+    /// 5.2/5.3/4.9s —— 单次生成内的缓冲复用，1GB 绰绰有余，这个上限几乎零代价。
+    var mlxCacheLimitMB: String = ""
+    /// MFLUXIBLE_MLX_WIRED_LIMIT_MB —— MLX **wired（锁定、不可换出）内存**上限（MB）。
+    /// 留空 = 不注入 = 引擎不设 wired 上限（保持 OS 默认）。**不接受 "none"**：
+    /// 引擎对这个变量走 as_int（engine.py:128-131），填 none 会在 import 期抛 ConfigError
+    /// 让服务直接起不来 —— 与 cache 那侧显式认 "none" 的写法不对称，校验必须分开。
+    /// 语义（engine.py:122-127）：wired 告诉 OS 这些权重缓冲不可被换出，防止两次生成之间
+    /// 被**其它进程**的内存压力挤出去；应设在模型常驻大小之上、但远低于 GPU 推荐工作集
+    /// （mx.device_info()["max_recommended_working_set_size"]，本机实测 107.5GB）。
+    /// wired 太多会饿死系统其余部分 —— 所以这是"有余量才调"的旋钮，默认留空最安全。
+    var mlxWiredLimitMB: String = ""
 
     init() {}
 
@@ -1783,6 +1822,47 @@ struct MfluxibleConfig: Codable {
         let rawHost = (try? c.decode(String.self, forKey: .host)) ?? host
         host = rawHost.isEmpty ? "127.0.0.1" : rawHost
         outputDir  = (try? c.decode(String.self, forKey: .outputDir)) ?? outputDir
+        // 这两个键是后加的：老 config.json 里没有，缺键必须回退成空串（= 不注入 = 引擎默认），
+        // 而不是让整个 mfluxible 段解码失败丢掉其它 7 个字段
+        mlxCacheLimitMB = (try? c.decode(String.self, forKey: .mlxCacheLimitMB)) ?? mlxCacheLimitMB
+        mlxWiredLimitMB = (try? c.decode(String.self, forKey: .mlxWiredLimitMB)) ?? mlxWiredLimitMB
+    }
+
+    // MARK: MLX 内存调优字段的校验（唯一真相：菜单入口、env 注入、--engine-flags 都用它）
+
+    /// 校验后的 cache limit（要注入的字符串）。**nil = 不注入**，引擎用内置默认 1024MB。
+    /// 合法：留空 / "none"（大小写不敏感，规范化成小写）/ 正整数。
+    var resolvedMlxCacheLimit: String? { normalizeLimit(mlxCacheLimitMB, allowNone: true) }
+
+    /// 校验后的 wired limit。**nil = 不注入**，引擎保持 OS 默认（不设 wired 上限）。
+    /// 合法：留空 / 正整数（**不含 "none"**，见 mlxWiredLimitMB 的说明）。
+    var resolvedMlxWiredLimit: String? { normalizeLimit(mlxWiredLimitMB, allowNone: false) }
+
+    /// 去空白后判定："none" 仅 allowNone 为真时认；其余必须是正整数（> 0）。
+    /// 0 一律拒绝：cache 侧关缓存的正规做法是 "none"（用 MLX 默认）或填一个明确的上限，
+    /// wired 侧 0 更是无意义值。返回规范化后的字符串，非法返回 nil。
+    private func normalizeLimit(_ raw: String, allowNone: Bool) -> String? {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.isEmpty { return nil }
+        if allowNone && v.lowercased() == "none" { return "none" }
+        guard let n = Int(v), n > 0 else { return nil }
+        return String(n)
+    }
+
+    /// 存了值但校验不通过的字段（供 Service.start 写日志、菜单标注用）。
+    /// 手改 config.json 塞进坏值时，绝不把它传给引擎：mfluxible 的 as_int 在 import 期
+    /// 就抛 ConfigError，服务会直接起不来 —— 宁可降级成引擎默认 + 明确说明原因。
+    var rejectedMlxLimits: [(field: String, value: String, expect: String)] {
+        var bad: [(field: String, value: String, expect: String)] = []
+        let cache = mlxCacheLimitMB.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cache.isEmpty, resolvedMlxCacheLimit == nil {
+            bad.append(("MFLUXIBLE_MLX_CACHE_LIMIT_MB", cache, "a positive integer in MB, or none"))
+        }
+        let wired = mlxWiredLimitMB.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !wired.isEmpty, resolvedMlxWiredLimit == nil {
+            bad.append(("MFLUXIBLE_MLX_WIRED_LIMIT_MB", wired, "a positive integer in MB"))
+        }
+        return bad
     }
 
     /// 启动参数：mfluxible-server 只认 --host/--port/--config/--reload/--version，
@@ -2558,6 +2638,17 @@ enum Service {
             if !m.loraPaths.isEmpty  { env["MFLUXIBLE_LORA_PATHS"] = m.loraPaths }
             if !m.loraScales.isEmpty { env["MFLUXIBLE_LORA_SCALES"] = m.loraScales }
             if !m.outputDir.isEmpty  { env["MFLUXIBLE_OUTPUT_DIR"] = m.outputDir }
+            // MLX 内存调优两旋钮：**非空且校验通过**才注入（resolvedMlx*Limit 见 MfluxibleConfig）。
+            // 留空 = 不注入 = 引擎内置默认（cache 1024MB / wired 不设上限），
+            // 所以这里绝不在前端补默认值 —— 补了反而剥夺用户"用引擎默认"的选择权。
+            // 校验不过（手改 config.json 塞的坏值）同样不注入：mfluxible 在 import 期
+            // 就用 as_int 解析，坏值会让服务起不来，不如降级到默认并在日志里说清原因。
+            if let v = m.resolvedMlxCacheLimit { env["MFLUXIBLE_MLX_CACHE_LIMIT_MB"] = v }
+            if let v = m.resolvedMlxWiredLimit { env["MFLUXIBLE_MLX_WIRED_LIMIT_MB"] = v }
+            for r in m.rejectedMlxLimits {
+                appendEngineLog("[Splash-MLX] ignored invalid \(r.field)=\(r.value) — expected \(r.expect); "
+                    + "starting with the engine default instead")
+            }
             // host/port 同时以 flag 传（见 serveArguments，flag 优先）；env 也注入保持一致
             if !m.host.isEmpty { env["MFLUXIBLE_HOST"] = m.host }
             if !m.port.isEmpty { env["MFLUXIBLE_PORT"] = m.port }
@@ -2575,6 +2666,13 @@ enum Service {
             return "start failed: posix_spawn returned \(errno)"
         }
         try? String(pid).write(to: pidURL, atomically: true, encoding: .utf8)
+        // 有被忽略的非法值时，把原因也带回给调用方（CLI 直接打印、App 打印到控制台），
+        // 否则用户只看到服务起来了，不会知道自己填的数没生效。合法配置下输出与以前逐字节一致。
+        if activeEngine == .mfluxible, !cfg.mfluxible.rejectedMlxLimits.isEmpty {
+            let ignored = cfg.mfluxible.rejectedMlxLimits
+                .map { "\($0.field)=\($0.value)" }.joined(separator: ", ")
+            return "started pid=\(pid) (ignored invalid: \(ignored) — engine defaults used)"
+        }
         return "started pid=\(pid)"
     }
 
@@ -3948,6 +4046,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             submenuItem("Output dir  $MFLUXIBLE_OUTPUT_DIR", items: outputDirItems()),
         ])
 
+        // MLX 内存调优：两项都是"有余量才调"的旋钮，默认留空 = 引擎内置默认。
+        // cache 有实测背书（引擎源码记录 6.9s→104.6s 的颠簸劣化），所以给几个常用档位；
+        // wired 的合理值取决于模型常驻大小与本机 GPU 推荐工作集，无法给出通用档位，
+        // 只留自由文本入口 + 一条判断准则，避免菜单诱导用户填一个会饿死系统的数。
+        items += section("MLX memory tuning", [
+            submenuItem("MLX cache MB  $MFLUXIBLE_MLX_CACHE_LIMIT_MB", items: mlxLimitItems(
+                raw: cfg.mfluxible.mlxCacheLimitMB,
+                resolved: cfg.mfluxible.resolvedMlxCacheLimit,
+                tag: kTagMfluxCacheLimit,
+                emptyLabel: "engine default 1024 MB",
+                options: [("1024", "1024 MB (engine default)"), ("2048", "2048 MB"),
+                          ("4096", "4096 MB"), ("none", "none — MLX's own uncapped default")],
+                customLabel: "Custom… (MB, or none)")),
+            submenuItem("MLX wired MB  $MFLUXIBLE_MLX_WIRED_LIMIT_MB", items: mlxLimitItems(
+                raw: cfg.mfluxible.mlxWiredLimitMB,
+                resolved: cfg.mfluxible.resolvedMlxWiredLimit,
+                tag: kTagMfluxWiredLimit,
+                emptyLabel: "no wired limit (OS default)",
+                options: [],
+                customLabel: "Custom… (MB)")),
+            // 判断准则写在这里：wired 给多大取决于模型常驻大小与本机 GPU 工作集，
+            // 没有通用档位，菜单不该诱导用户随手填一个会饿死系统的数。
+            disabled("Keep wired above the model's resident size, well below the GPU working set"),
+        ])
+
+        return items
+    }
+
+    /// MLX 内存上限字段（cache / wired）的子菜单：与 loraItems 同款"自由文本"结构
+    /// —— 首行显示当前值、中间给可选档位（可为空）、末尾自由文本入口 + 清空入口。
+    /// 首行必须写清留空语义：这两项的"空"不是"0/无上限"，而是"交给引擎默认"
+    /// （cache 1024MB / wired 不设上限）。
+    /// - Parameters:
+    ///   - raw:        config.json 里的原始字符串（可能含首尾空白或非法值）
+    ///   - resolved:   校验+规范化后的值，nil = 不注入（用引擎默认）
+    ///   - emptyLabel: 留空/非法时在首行显示的引擎默认说明
+    ///   - options:    常用档位 (value, label)；空数组 = 只给自由文本入口
+    private func mlxLimitItems(raw: String, resolved: String?, tag: Int, emptyLabel: String,
+                               options: [(String, String)], customLabel: String) -> [NSMenuItem] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 三态互斥：留空 → 引擎默认；有值但校验不过 → 当场指出被忽略；否则显示生效值。
+        // 用 if-let 绑定而非强解包，resolved 为 nil 的两个分支各自独立成立。
+        let header: String
+        if let r = resolved {
+            header = r == "none" ? "Current: none (MLX default)" : "Current: \(r) MB"
+        } else if trimmed.isEmpty {
+            header = "Current: \(emptyLabel)"
+        } else {
+            // 手改 config.json 塞的坏值要当场指出：只显示 "Current: abc" 会让人以为它生效了，
+            // 而实际启动时已被忽略（见 Service.start 的 rejectedMlxLimits）
+            header = "Current: \(trimmed) — invalid, ignored (\(emptyLabel))"
+        }
+        var items: [NSMenuItem] = [disabled(header), .separator()]
+
+        for (value, label) in options {
+            let it = NSMenuItem(title: label, action: #selector(pickValue(_:)), keyEquivalent: "")
+            it.target = self; it.tag = tag; it.representedObject = value
+            it.state = (value == resolved) ? .on : .off
+            items.append(it)
+        }
+        if !options.isEmpty { items.append(.separator()) }
+
+        let set = NSMenuItem(title: customLabel, action: #selector(pickCustom(_:)), keyEquivalent: "")
+        set.target = self; set.tag = tag
+        items.append(set)
+
+        let clear = NSMenuItem(title: "Use engine default", action: #selector(pickValue(_:)),
+                               keyEquivalent: "")
+        clear.target = self; clear.tag = tag; clear.representedObject = ""
+        clear.isEnabled = !trimmed.isEmpty
+        items.append(clear)
         return items
     }
 
@@ -4525,6 +4694,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case kTagMfluxLoraScales: cfg.mfluxible.loraScales = v
         case kTagMfluxPort:       cfg.mfluxible.port = v
         case kTagMfluxOutputDir:  cfg.mfluxible.outputDir = v
+        // 菜单档位（含 "Clear"/"Use engine default" 传来的空串）都是白名单里的值，
+        // 直接存原文即可；自由文本入口的校验在 pickCustom 做（见 mlxLimitSpec）
+        case kTagMfluxCacheLimit: cfg.mfluxible.mlxCacheLimitMB = v
+        case kTagMfluxWiredLimit: cfg.mfluxible.mlxWiredLimitMB = v
         default: return
         }
         cfg.save()
@@ -4583,6 +4756,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 return
             }
             cfg.mfluxible.port = String(n)
+        // ── mfluxible 的 MLX 内存调优字段。校验规则见 mlxLimitSpec 的说明文字：
+        // cache 允许正整数或字面量 none（引擎对这两个变量解析方式不对称 ——
+        // cache 侧显式认 "none"，wired 侧只有 as_int，填 none 会让服务起不来）
+        case kTagMfluxCacheLimit, kTagMfluxWiredLimit:
+            let isCache = (tag == kTagMfluxCacheLimit)
+            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            // cache 侧认字面量 none（引擎先判 `.lower() == "none"` 再 as_int）；
+            // wired 侧没有这个分支，填 none 会让引擎 import 期抛 ConfigError，故只放行正整数
+            if isCache && trimmed.lowercased() == "none" {
+                cfg.mfluxible.mlxCacheLimitMB = "none"
+                break
+            }
+            // 正整数才采纳：0 与负数对这两个上限都无意义（关缓存请填 none）
+            guard let n = Int(trimmed), n > 0 else {
+                alert(title: "Invalid MLX memory limit",
+                      message: mlxLimitSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            if isCache { cfg.mfluxible.mlxCacheLimitMB = String(n) }
+            else       { cfg.mfluxible.mlxWiredLimitMB = String(n) }
         default: return
         }
         cfg.save()
@@ -4635,7 +4828,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case kTagMfluxLoraPaths:  return ("LoRA paths", "local .safetensors files, comma-separated", cfg.mfluxible.loraPaths)
         case kTagMfluxLoraScales: return ("LoRA scales", "one per path, comma-separated, e.g. 0.8,1.0", cfg.mfluxible.loraScales)
         case kTagMfluxPort:       return ("Custom port", "1-65535, e.g. 8421", cfg.mfluxible.port)
+        case kTagMfluxCacheLimit, kTagMfluxWiredLimit: return mlxLimitSpec(tag)
         default:                 return ("Custom context length", "e.g. 100K / 32768", cfg.maxContext)
+        }
+    }
+
+    /// MLX 内存上限字段的弹窗文案。两处共用（customSpec 的入口文案 + pickCustom 的报错），
+    /// 校验规则只写一遍，避免"弹窗说 A、代码校验 B"。
+    ///
+    /// 两个字段的合法值集合**故意不对称**，因为引擎自己就不对称（mfluxible 0.9.3 engine.py）：
+    ///   - cache：`os.environ.get(..., "1024")` 后先判 `.lower() == "none"` 再 as_int
+    ///     → 认正整数与字面量 none
+    ///   - wired：`if _raw: as_int(...)`，没有 none 分支
+    ///     → 只认正整数；填 none 会在 import 期抛 ConfigError，服务起不来
+    private func mlxLimitSpec(_ tag: Int) -> (title: String, message: String, current: String) {
+        switch tag {
+        case kTagMfluxCacheLimit:
+            return ("MLX cache limit (MB)",
+                    "Megabytes MLX may keep in its reuse cache. Positive integer, or \"none\" "
+                    + "for MLX's own uncapped default.\n\nEmpty = engine default 1024 MB, which "
+                    + "the engine's own benchmarks favour: uncapped, the cache grew to 8.6 GB on "
+                    + "top of 10.1 GB of weights and generations degraded 6.9s → 104.6s once the "
+                    + "machine started thrashing; capped at 1 GB the same runs took ~5s.\n\n"
+                    + "Raise it only if you have spare RAM and see cache thrash within one "
+                    + "generation.",
+                    cfg.mfluxible.mlxCacheLimitMB)
+        case kTagMfluxWiredLimit:
+            return ("MLX wired limit (MB)",
+                    "Megabytes of MLX buffers wired (locked, non-pageable) so other processes "
+                    + "cannot evict the weights between generations. Positive integer only — "
+                    + "\"none\" is rejected by the engine and would stop it from starting.\n\n"
+                    + "Empty = no wired limit (OS default).\n\nSet it above the model's resident "
+                    + "size but well below the GPU recommended working set "
+                    + "(mx.device_info max_recommended_working_set_size). Wiring too much "
+                    + "starves the rest of the system.",
+                    cfg.mfluxible.mlxWiredLimitMB)
+        default:
+            return ("MLX memory limit", "Megabytes, positive integer", "")
         }
     }
 
@@ -5108,6 +5337,15 @@ func runCLI(_ argv: [String]) -> Bool {
         if activeEngine == .mfluxible {
             print("gating:  (不适用 —— mfluxible 配置全走环境变量，无 serve flag 门控)")
             print("  env: MFLUXIBLE_MODEL / MFLUXIBLE_QUANTIZE / MFLUXIBLE_LORA_PATHS / MFLUXIBLE_LORA_SCALES / MFLUXIBLE_OUTPUT_DIR")
+            print("       MFLUXIBLE_MLX_CACHE_LIMIT_MB / MFLUXIBLE_MLX_WIRED_LIMIT_MB")
+            // 把这两个性能旋钮的实际生效值也打出来：留空 = 不注入 = 引擎内置默认，
+            // 而这层"空等于默认"的间接性光看 config.json 看不出来，必须显式报告。
+            let m = cfg.mfluxible
+            print("  mlx cache limit: \(m.resolvedMlxCacheLimit ?? "(not set — engine default 1024 MB)")")
+            print("  mlx wired limit: \(m.resolvedMlxWiredLimit ?? "(not set — no wired limit)")")
+            for r in m.rejectedMlxLimits {
+                print("  ❌ ignored invalid \(r.field)=\(r.value) — expected \(r.expect)")
+            }
         } else {
             for p in (activeEngine == .mlx ? kMlxGatedParams : kGatedParams) {
                 print("  \(Service.flagAvailable(p.flag) ? "✅" : "❌") \(p.flag)")

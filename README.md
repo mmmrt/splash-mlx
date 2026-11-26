@@ -56,6 +56,19 @@ probe, so the Settings menu shows the variables it sets instead:
 | LoRA scales | `MFLUXIBLE_LORA_SCALES` | — |
 | Port | `MFLUXIBLE_PORT` | `8420` |
 | Output dir | `MFLUXIBLE_OUTPUT_DIR` | engine default |
+| MLX cache MB | `MFLUXIBLE_MLX_CACHE_LIMIT_MB` | engine default `1024` (positive integer, or `none`) |
+| MLX wired MB | `MFLUXIBLE_MLX_WIRED_LIMIT_MB` | not set (positive integer only) |
+
+The two memory knobs are optional and deliberately injected **only when non-empty**, so leaving a
+field blank keeps the engine's own default rather than pinning one from the UI. `MLX cache MB` caps
+MLX's reuse cache; the engine's own benchmarks show why a cap matters — uncapped, the cache grew to
+8.6 GB on top of 10.1 GB of weights and generations degraded from 6.9s to 104.6s once the machine
+started thrashing, while capping at 1 GB brought the same runs back to ~5s. `MLX wired MB` locks
+weights so other processes cannot evict them between generations; keep it above the model's resident
+size but well below the GPU recommended working set (`mx.device_info`
+`max_recommended_working_set_size`), since wiring too much starves the rest of the system. Note the
+two accept different values: only the cache variable understands `none`, so a `none` typed into the
+wired field is rejected in the UI rather than passed through to a start-up error.
 
 It also sets `MFLUXIBLE_CONFIG=none` so a stray `mfluxible.toml` can never leak unknown keys into
 the start, and it deliberately does **not** set `HF_ENDPOINT` — weights are meant to be on disk
