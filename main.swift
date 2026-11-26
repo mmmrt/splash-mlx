@@ -704,6 +704,13 @@ private let kTagMfluxOutputDir  = 110  // MFLUXIBLE_OUTPUT_DIR
 private let kTagMfluxCacheLimit = 111  // MFLUXIBLE_MLX_CACHE_LIMIT_MB（MLX 计算结果缓存上限）
 private let kTagMfluxWiredLimit = 112  // MFLUXIBLE_MLX_WIRED_LIMIT_MB（MLX wired 锁定内存上限）
 
+/// mlx-serve **图像模型**专属参数（26.11.3 --help 实测）。tag 接既有最大 112 起，全局不重号。
+/// 这些 flag 引擎层面是认识的，但只对图像（媒体 DiT）模型有意义，所以除 flagAvailable 外
+/// 还要过 ModelCapGate.imageOnly 这道模型分区门；反之 chat 专属项过 .chatOnly。
+private let kTagMlxAneImage      = 113  // --ane-image（图像 DiT 的 MLP 份额搬 ANE，帮助原文点名 Krea / MiniMax-H3）
+private let kTagMlxAneSplit      = 114  // --ane-split（强制媒体 offload 的 ANE 份额 0..1，不按模型校准）
+private let kTagMlxMaxConcurrent = 115  // --max-concurrent（请求队列规模；引擎默认 1）
+
 /// mfluxible 的模型清单探测脚本（Python，跑在引擎自带 venv 里）。
 ///
 /// **为什么不在 Swift 里硬编码 28 条 repo 映射**：那份表会随引擎升级漂移，
@@ -1010,22 +1017,50 @@ private let kMlxGatedParams: [(tag: Int, flag: String)] = [
     (kTagMlxAblationProfiles, "--ablation-profiles"),
     (kTagMlxAblationKeyFile,  "--ablation-key-file"),
     (kTagMlxWiredMarginGib,   "--wired-margin-gib"),
+    // 图像（媒体 DiT）专属 flag：引擎认识它们，但是否适用由 ModelCapGate.imageOnly 判
+    (kTagMlxAneImage,         "--ane-image"),
+    (kTagMlxAneSplit,         "--ane-split"),
+    (kTagMlxMaxConcurrent,    "--max-concurrent"),
 ]
 
 private func flagForTag(_ tag: Int) -> String? {
     (kGatedParams + kMlxGatedParams).first { $0.tag == tag }?.flag
 }
 
-/// tag → 该参数依赖的**模型包自带部件**。和 flagForTag 同构，供 validateMenuItem 兜底。
-/// 没登记 = 不依赖模型部件（只受引擎能力门控）。
-private func capGateForTag(_ tag: Int) -> AppDelegate.ModelCapGate? {
+/// tag → 该参数依赖的**模型包自带部件/分区**。和 flagForTag 同构，供 validateMenuItem 兜底。
+/// 返回数组：一项可能同时受多道模型门约束（如 --mtp 既要包里有 MTP 头，又必须是文本模型），
+/// 数组内是 AND —— 全部满足才可用。没登记 = 不依赖模型（只受引擎能力门控）。
+///
+/// **分区门（.chatOnly / .imageOnly）这张表是 `MLXConfig.serveArguments` 分区守卫的精确镜像**：
+/// serveArguments 里凡是带 `!isImage` 守卫的 flag 都在下面登记 .chatOnly，凡是带 `isImage`
+/// 守卫的登记 .imageOnly。两处必须同步改 —— 否则会出现"菜单能点、命令行却不拼"
+/// （用户以为生效了）或"菜单置灰、命令行还在拼"（白占内存）的缝隙。
+/// 隐藏项（不进菜单）也一并登记：validateMenuItem 虽查不到它们的 tag，但这张表
+/// 同时充当"哪些 flag 属于哪个分区"的单一真相文档，未来把隐藏项提到菜单时不会遗漏。
+private func capGatesForTag(_ tag: Int) -> [AppDelegate.ModelCapGate] {
     switch tag {
-    case kTagMlxMTP:           return .mtp
-    case kTagMlxVision:        return .vision
+    // --mtp 是投机解码：模型包里得真带头，且只对文本生成模型有意义（两道门 AND）
+    case kTagMlxMTP:           return [.mtp, .chatOnly]
+    // --no-vision 关掉视觉塔：包里得有视觉塔才有意义，且图像包的视觉塔是它的文本编码器，
+    // 关掉模型就跑不起来 —— 所以图像模型下同样禁用
+    case kTagMlxVision:        return [.vision, .chatOnly]
     // Splash --disable-ane 的 needs="dense_ffn"：ANE FFN 拆分只对 dense 模型生效，
     // MoE 包（专家权重）上整组置灰。探测不到包时 fail open（见 ModelCaps.denseFfn）。
-    case kTagSplashDisableAne: return .denseFfn
-    default:                   return nil
+    case kTagSplashDisableAne: return [.denseFfn]
+    // ── 文本生成（chat/completion）专属：与 serveArguments 的 !isImage 守卫一一对应。
+    // 上下文/KV/前缀缓存/解码注意力量化是 KV-cache 解码器语义，图像 DiT 没有 token 序列；
+    // MTP/PLD/drafter/dspark/llama-* 是投机解码路径；.gguf 是文本模型的分发格式。
+    case kTagMlxCtx, kTagMlxKvQuant, kTagMlxPrefixMem, kTagMlxPrefixDisk,
+         kTagMlxPrefixEnt, kTagMlxNoPrefixCacheRam, kTagMlxPLD, kTagMlxReasoningBudget,
+         kTagMlxPleGpu, kTagMlxDrafter, kTagMlxMtpGreedyTail, kTagMlxMtpDepth,
+         kTagMlxMtpMaxDepth, kTagMlxMaxMtpCtx, kTagMlxMtpMinDepth, kTagMlxDecodeAttnQuant,
+         kTagMlxEngine, kTagMlxMlxGguf, kTagMlxDspark, kTagMlxAne, kTagMlxAneSlots,
+         kTagMlxInt8Qk, kTagMlxLmHeadMxfp8, kTagMlxLlamaMtpDrafts, kTagMlxLlamaUbatch:
+        return [.chatOnly]
+    // ── 图像（媒体 DiT）专属：与 serveArguments 的 isImage 守卫一一对应。
+    case kTagMlxAneImage, kTagMlxAneSplit, kTagMlxW8a8, kTagMlxMaxConcurrent:
+        return [.imageOnly]
+    default:                   return []
     }
 }
 // sys/proc.h: SIDL=1 SRUN=2 SSLEEP=3 SSTOP=4 SZOMB=5
@@ -1137,6 +1172,10 @@ private var engineModelsDir: URL {
 ///              形如 `language_model.mtp.*`，无 sidecar、config 里也没有 num_nextn_predict_layers）
 ///   - Vision：① `model-vision.safetensors` 独立文件 ② 主分片里的视觉张量
 ///              （`model.visual.*` 或 `vision_tower.*` 两种前缀都见过）③ config.json 的 `vision_config`
+///   - Image：图像（媒体）模型分区，判定见 `isImageModelPackage`。mlx-serve 既能跑
+///            文本 LLM 也能跑图像扩散包，两类模型的可用参数集合**几乎不重叠**
+///            （--ctx-size / 前缀缓存 / MTP 对图像模型毫无意义，反过来 --ane-image /
+///            --w8a8 只对媒体 DiT 生效），所以按包类型做菜单门控与启动参数拼装。
 struct ModelCaps {
     var mtp: Bool = false
     var vision: Bool = false
@@ -1145,6 +1184,10 @@ struct ModelCaps {
     /// 的 fail-open 纪律一致）；只有**探测到 MoE 证据**（config 的专家数键 /
     /// *.experts.* 张量）才判 false。GGUF 单文件无目录结构可探，同样 fail open。
     var denseFfn: Bool = true
+    /// 图像（媒体）模型包。默认 false = fail open：探不到包 / 读不到 config 时
+    /// **按文本模型处理**，保持既有 chat 行为分毫不变 —— 只有读到正向图像证据
+    /// （diffusers 管线 / config 的 image 分区）才判 true。
+    var isImage: Bool = false
 }
 /// 按路径缓存：菜单每次展开都重建，不能每次重读几十 MB 的 index.json。
 private var modelCapsCache: [String: ModelCaps] = [:]
@@ -1171,6 +1214,9 @@ private func modelCaps(_ path: String) -> ModelCaps {
             if caps.mtp && caps.vision && !caps.denseFfn { break }
         }
     }
+    // 图像分区：两种打包风格（mlx-serve 自有 config.json 分区 / diffusers 管线）共用一份判定
+    caps.isImage = isImageModelPackage(at: URL(fileURLWithPath: path))
+
     // config.json：vision_config 是视觉的最后一道保险（纯文本模型不会有它）；
     // 专家数键（num_experts / num_local_experts / n_routed_experts）是 MoE 的另一路证据。
     if let data = try? Data(contentsOf: URL(fileURLWithPath: (path as NSString).appendingPathComponent("config.json"))),
@@ -1240,6 +1286,30 @@ private func isDiffusionHFCacheEntry(_ entryDir: URL) -> Bool {
     return false
 }
 
+/// 目录是否为 **mlx-serve 的图像（媒体）模型包**。真机两种打包风格都要认：
+///   ① mlx-serve 自有分区包（ddalcu/MiniMax-H3-Image-MLX-Serve-8bit）：config.json 里
+///      `"partition": "image"`，或 `"tasks": ["t2i", "edit"]`；
+///   ② diffusers 布局（Qwen/Qwen-Image-2.1）：根有 model_index.json 含 `_class_name`
+///      —— 直接复用 `isDiffusionPipelinePackage`，绝不另造第二份判定（单一真相）。
+///
+/// fail-open 纪律（与 modelCaps 其余项一致）：读不到 / 解析失败 / 无图像证据 → false，
+/// 即「按文本模型处理」。这样图像门控永远不会误伤 chat 模型的既有行为。
+private func isImageModelPackage(at dir: URL) -> Bool {
+    if isDiffusionPipelinePackage(at: dir) { return true }
+    guard let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
+          let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+    if let partition = cfg["partition"] as? String, partition.lowercased() == "image" { return true }
+    // tasks 是 mlx-serve 图像包声明的用途集合（t2i = text-to-image，edit = 图像编辑）。
+    // 只认这几个明确的图像用途字面量，避免把别的分区（audio/video）误判成图像。
+    if let tasks = cfg["tasks"] as? [Any] {
+        let imageTasks: Set<String> = ["t2i", "text-to-image", "edit", "image-edit"]
+        for t in tasks {
+            if let s = t as? String, imageTasks.contains(s.lowercased()) { return true }
+        }
+    }
+    return false
+}
+
 /// 目录是否「看起来是模型包」：根有 config.json / model_index.json，或任一 *.safetensors。
 /// 供目录扫描兜底（mlx-serve list 失败时）排除**非模型目录**——用户可能把无关目录
 /// 放进模型库（如 WorkBuddy/files），旧逻辑只因它在 <models>/<owner>/ 下就当成幻影
@@ -1253,8 +1323,45 @@ private func looksLikeModelPackage(at dir: URL) -> Bool {
        entries.contains(where: { $0.hasSuffix(".safetensors") }) { return true }
     return false
 }
-// ==== MODEL-KIND-END ====
+/// 模型清单里的一个条目：名字 + 它属于哪个**服务分区**。
+///
+/// 为什么需要 kind：mlx-serve 一个引擎同时服务文本模型和图像模型，两者的可用参数
+/// 集合几乎不重叠（见 ModelCapGate.chatOnly / .imageOnly）。菜单必须**分组显示**：
+/// 上一版的做法是把 image 直接过滤掉（防止图像权重泄漏进 LLM 菜单），
+/// 但那样用户就**根本选不到**图像模型了。分组是两边都要的解：既不混排
+/// （分组隔离，不会把图像包当成 chat 模型误选），又能选到。
+///
+/// splash / mfluxible 两个引擎的清单不分类型（splash 只服务文本，mfluxible 只服务图像），
+/// 统一标 `.chat` / `.image` 但渲染时不分组 —— 分组只对 mlx 生效。
+struct ModelEntry {
+    /// 清单上的名字（org/repo，或 mfluxible 的模型 key）
+    var name: String
+    /// 服务分区（判定依据：`mlx-serve list` 的 TYPE 列，兼容无 TYPE 的老输出时退回包 marker）
+    var kind: ModelKind
+}
 
+/// 模型的服务分区。只用三个值 —— 引擎 TYPE 列里 embedding/vision/audio/text
+/// 对 LLM 菜单而言全部归入 `other`（不进任何一组）：那些类型两个 LLM 引擎都跑不了，
+/// 列出来只会让用户选到一个起不来的服务。
+enum ModelKind {
+    /// 文本生成（TYPE = chat / completion）
+    case chat
+    /// 图像生成（TYPE = image）
+    case image
+    /// 其它类型（embedding / vision / audio / text）：不进 LLM 菜单
+    case other
+
+    /// `mlx-serve list` 的 TYPE 列 → 分区。未知类型归 other（宁缺毋滥，
+    /// 引擎以后新增的类型不会默默混进 chat 组 —— 与上一版白名单纪律一致）。
+    init(listType raw: String) {
+        switch raw.lowercased() {
+        case "chat", "completion": self = .chat
+        case "image":              self = .image
+        default:                   self = .other
+        }
+    }
+}
+// ==== MODEL-KIND-END ====
 // ==== MFLUXIBLE-MODELS-BEGIN ====
 /// mfluxible 的「本机已下载模型」探测。**与两个 LLM 引擎同一原则：只列本机真有的，
 /// 绝不列引擎支持的幻影清单。**
@@ -1550,6 +1657,21 @@ struct MLXConfig: Codable {
     /// --wired-margin-gib <n>：wired 内存余量（2..32，源码隐藏旋钮，非公开契约）。
     var wiredMarginGib: String = ""
 
+    // ── 图像（媒体 DiT）模型专属参数。mlx-serve 同一引擎既能跑 chat 也能跑图像，
+    // 但图像模型的可用旋钮与文本模型几乎不重叠。三项都只在**当前选中的包是图像模型**
+    // 时才拼进命令行（见 serveArguments 的 isImage 分支），chat 模型下即使手改了
+    // config.json 也不会被传 —— 避免把媒体路径的开关白塞给文本模型。──
+    /// --ane-image：把图像 DiT 每个 block 的 MLP 拿一份到神经引擎（ANE）与 GPU 并行跑。
+    /// int8/fp16 **有损**，默认关；帮助原文点名支持 Krea / MiniMax-H3 / ACE-Step。
+    /// 首次请求校准一次 share（约 1s）并复用；放不下那份副本的模型引擎会按名拒绝。
+    var aneImage: Bool = false
+    /// --ane-split <f>：强制媒体 offload 的 ANE 份额（0..1），不按模型校准。
+    /// 留空 = 不传，用引擎校准出来的份额（校准值通常更贴合本机）。
+    var aneSplit: String = ""
+    /// --max-concurrent <n>：请求队列规模（n + 32 个等待后新请求阻塞），引擎默认 1。
+    /// 留空 = 不传 = 默认 1。图像生成是单次秒级的重活，并发拉高只会抢同一块显存。
+    var maxConcurrent: String = ""
+
     init() {}
 
     /// 同 Config：任一字段缺失都退回默认，不整体丢弃
@@ -1622,6 +1744,11 @@ struct MLXConfig: Codable {
         ablationProfiles  = (try? c.decode(String.self, forKey: .ablationProfiles)) ?? ablationProfiles
         ablationKeyFile   = (try? c.decode(String.self, forKey: .ablationKeyFile)) ?? ablationKeyFile
         wiredMarginGib    = (try? c.decode(String.self, forKey: .wiredMarginGib)) ?? wiredMarginGib
+        // 图像模型专属字段：老配置里根本没有这些键，逐字段回退默认值
+        // （= 不传图像 flag），与升级前行为一致；其它字段一个也不能丢。
+        aneImage          = (try? c.decode(Bool.self, forKey: .aneImage)) ?? aneImage
+        aneSplit          = (try? c.decode(String.self, forKey: .aneSplit)) ?? aneSplit
+        maxConcurrent     = (try? c.decode(String.self, forKey: .maxConcurrent)) ?? maxConcurrent
         // 旧拼写迁移：--mtp-depth 在 26.11.3 改名 --mtp-max-depth（旧拼写仍收但告警）。
         // 老配置只存了 mtpDepth：把值迁到新字段，拼装时优先新拼写、老引擎回退旧拼写。
         if mtpMaxDepth.isEmpty, !mtpDepth.isEmpty { mtpMaxDepth = mtpDepth }
@@ -1650,9 +1777,27 @@ struct MLXConfig: Codable {
         return FileManager.default.fileExists(atPath: p) ? p : ""
     }
 
+    /// 当前选中的包是否**图像模型**。
+    ///
+    /// 为什么放在 MLXConfig 上：`serveArguments` 是配置结构体的方法，拿不到 AppDelegate
+    /// 的 `currentModelPackPath`，但它自己就能算出包路径（`resolvedModelPath`）。
+    /// 菜单门控与拼装必须用**同一份判定**，所以两边都读 `modelCaps(path).isImage`
+    /// （内部复用 `isImageModelPackage`，带路径缓存）—— 绝不在菜单侧另写一套。
+    ///
+    /// fail-open：模型为空（按需加载整库）或路径探不到时 isImage = false，
+    /// 按文本模型处理，保持 chat 现状零差异。
+    var resolvedIsImage: Bool {
+        let path = resolvedModelPath
+        return !path.isEmpty && modelCaps(path).isImage
+    }
+
     var serveArguments: [String] {
         var a: [String] = []
         let path = resolvedModelPath
+        // 图像模型的启动参数按**分区**拼：下面每一个 chat 专属 flag 都先问 isImage。
+        // 这不是风格问题而是内存问题 —— 给一个 30GB 的图像扩散包配 16GB 前缀缓存
+        // + 32GB SSD 层 + 64K 上下文，是几十 GB 的纯浪费，甚至直接触发内存预检失败。
+        let isImage = resolvedIsImage
         if path.isEmpty {
             // 不带 --model：走 `serve` 的按需加载，请求里点名 org/repo 即可
             a = ["serve"]
@@ -1663,15 +1808,18 @@ struct MLXConfig: Codable {
             a += ["--port", port]
         }
         if !host.isEmpty, Service.flagAvailable("--host") { a += ["--host", host] }
-        if !ctxSize.isEmpty, Service.flagAvailable("--ctx-size") { a += ["--ctx-size", ctxSize] }
-        if kvQuant != "off", Service.flagAvailable("--kv-quant") { a += ["--kv-quant", kvQuant] }
-        if !prefixCacheDisk.isEmpty, Service.flagAvailable("--prefix-cache-disk") {
+        // ── 以下为**文本生成（chat/completion）专属**参数，图像模型一律不拼。
+        // 判据与菜单门控同源（ModelCapGate.chatOnly 读的就是同一个 isImage），
+        // 所以不存在"菜单置灰但命令行还在传"或反之的缝隙。
+        if !isImage, !ctxSize.isEmpty, Service.flagAvailable("--ctx-size") { a += ["--ctx-size", ctxSize] }
+        if !isImage, kvQuant != "off", Service.flagAvailable("--kv-quant") { a += ["--kv-quant", kvQuant] }
+        if !isImage, !prefixCacheDisk.isEmpty, Service.flagAvailable("--prefix-cache-disk") {
             a += ["--prefix-cache-disk", prefixCacheDisk]
         }
-        if !prefixCacheMem.isEmpty, Service.flagAvailable("--prefix-cache-mem") {
+        if !isImage, !prefixCacheMem.isEmpty, Service.flagAvailable("--prefix-cache-mem") {
             a += ["--prefix-cache-mem", prefixCacheMem]
         }
-        if !prefixCacheEntries.isEmpty, Service.flagAvailable("--prefix-cache-entries") {
+        if !isImage, !prefixCacheEntries.isEmpty, Service.flagAvailable("--prefix-cache-entries") {
             a += ["--prefix-cache-entries", prefixCacheEntries]
         }
         if !maxResidentModels.isEmpty, Service.flagAvailable("--max-resident-models") {
@@ -1683,21 +1831,24 @@ struct MLXConfig: Codable {
         if !idleEvictSecs.isEmpty, Service.flagAvailable("--idle-evict-secs") {
             a += ["--idle-evict-secs", idleEvictSecs]
         }
-        if !drafter.isEmpty, Service.flagAvailable("--drafter") { a += ["--drafter", drafter] }
-        if noVision, Service.flagAvailable("--no-vision") { a += ["--no-vision"] }
+        // --drafter（投机解码助手）与 --no-vision（关掉视觉编码器）同样只对文本模型有意义：
+        // 图像包里的 Qwen3VL 恰恰是它的**文本编码器**，关掉直接让模型跑不起来。
+        if !isImage, !drafter.isEmpty, Service.flagAvailable("--drafter") { a += ["--drafter", drafter] }
+        if !isImage, noVision, Service.flagAvailable("--no-vision") { a += ["--no-vision"] }
         // --metrics 强制打开，不出现在菜单里。
         // 原因：菜单的运行信息栏（tok/s、TTFT、内存）全部依赖 metrics 端点，
         // 让用户关掉它只会得到一排 0 —— 那就不是"可选项"，是必需品。
         if Service.flagAvailable("--metrics") { a += ["--metrics"] }
-        if !enablePLD, Service.flagAvailable("--no-pld") { a += ["--no-pld"] }
+        // PLD 靠 prompt/已生成 token 的 n-gram 命中做投机，图像模型没有 token 序列可言
+        if !isImage, !enablePLD, Service.flagAvailable("--no-pld") { a += ["--no-pld"] }
         // MTP 三态：
         //   "on"   显式传 --mtp —— MoE 模型引擎**默认关** MTP，不显式传就永远开不上（旧版缺 --mtp 的根因）
         //   "off"  显式传 --no-mtp
         //   "auto" 不传，完全交给引擎默认（dense 默认开、MoE 默认关）
         // 双重门控：引擎要认识该 flag，且模型包里**真有 MTP 头**，否则静默丢弃 ——
         // 和菜单置灰同一语义，避免传了没用的 flag 或让不认识的 flag 把启动打挂。
-        if mtpMode == "on", Service.flagAvailable("--mtp"), modelCaps(path).mtp { a += ["--mtp"] }
-        if mtpMode == "off", Service.flagAvailable("--no-mtp") { a += ["--no-mtp"] }
+        if !isImage, mtpMode == "on", Service.flagAvailable("--mtp"), modelCaps(path).mtp { a += ["--mtp"] }
+        if !isImage, mtpMode == "off", Service.flagAvailable("--no-mtp") { a += ["--no-mtp"] }
         // API Key：26.10.1 起优先 `--api-key-env` —— argv 是进程表全机可读的，
         // 明文密钥不该出现在命令行；密钥改由 Service.start 注入环境变量（名字必须
         // 与 kMlxApiKeyEnvVar 一致，两处引用同一个常量）。老引擎不认识 --api-key-env
@@ -1708,48 +1859,68 @@ struct MLXConfig: Codable {
         }
         // ── mlx-serve 26.10.1 新增项。全部逐项 flagAvailable 过滤：
         // 老引擎不认识时静默降级为不传，服务照常起（与 Splash 1.1.0 四项同一套纪律）。
-        if pleGpu, Service.flagAvailable("--ple-gpu") { a += ["--ple-gpu"] }
-        if mtpGreedyTail, Service.flagAvailable("--mtp-greedy-tail") { a += ["--mtp-greedy-tail"] }
+        // --ple-gpu 是 Qwen3.8-Flash-Next 专属（~30GB n-gram 表常驻 GPU），
+        // MTP 全家桶同理 —— 全部属于文本投机解码路径，图像模型一律不拼。
+        if !isImage, pleGpu, Service.flagAvailable("--ple-gpu") { a += ["--ple-gpu"] }
+        if !isImage, mtpGreedyTail, Service.flagAvailable("--mtp-greedy-tail") { a += ["--mtp-greedy-tail"] }
         // 26.11.3：--mtp-depth 改名 --mtp-max-depth（旧拼写降为 deprecated 别名，传了会告警）。
         // 老配置的 mtpDepth 已在解码层迁到 mtpMaxDepth；优先新拼写，
         // 老引擎不认识新 flag 时回退旧拼写（行为一致）。两者只传其一，绝不双传。
-        if !mtpMaxDepth.isEmpty {
+        // MTP 草稿深度同样只对文本生成有意义，图像模型不拼。
+        if !isImage, !mtpMaxDepth.isEmpty {
             if Service.flagAvailable("--mtp-max-depth") { a += ["--mtp-max-depth", mtpMaxDepth] }
             else if Service.flagAvailable("--mtp-depth") { a += ["--mtp-depth", mtpMaxDepth] }
-        } else if !mtpDepth.isEmpty, Service.flagAvailable("--mtp-depth") {
+        } else if !isImage, !mtpDepth.isEmpty, Service.flagAvailable("--mtp-depth") {
             a += ["--mtp-depth", mtpDepth]
         }
-        if !maxMtpCtx.isEmpty, Service.flagAvailable("--max-mtp-ctx") { a += ["--max-mtp-ctx", maxMtpCtx] }
-        if noDecodeAttnQuant, Service.flagAvailable("--no-decode-attn-quant") { a += ["--no-decode-attn-quant"] }
-        if !ggufEngine.isEmpty, Service.flagAvailable("--engine") { a += ["--engine", ggufEngine] }
-        if mlxGguf, Service.flagAvailable("--mlx-gguf") { a += ["--mlx-gguf"] }
+        if !isImage, !maxMtpCtx.isEmpty, Service.flagAvailable("--max-mtp-ctx") { a += ["--max-mtp-ctx", maxMtpCtx] }
+        // --no-decode-attn-quant / --int8-qk / --lm-head-mxfp8 都是**解码阶段**的权重量化，
+        // 图像 DiT 没有 decode 循环也没有 LM head。
+        if !isImage, noDecodeAttnQuant, Service.flagAvailable("--no-decode-attn-quant") { a += ["--no-decode-attn-quant"] }
+        // .gguf 只用于文本模型（llama.cpp / ds4 路由），图像包永远是 safetensors 布局
+        if !isImage, !ggufEngine.isEmpty, Service.flagAvailable("--engine") { a += ["--engine", ggufEngine] }
+        if !isImage, mlxGguf, Service.flagAvailable("--mlx-gguf") { a += ["--mlx-gguf"] }
         if !lanShare.isEmpty, Service.flagAvailable("--lan-share") { a += ["--lan-share", lanShare] }
         if lanDiscover, Service.flagAvailable("--lan-discover") { a += ["--lan-discover"] }
-        if !reasoningBudget.isEmpty, Service.flagAvailable("--reasoning-budget") { a += ["--reasoning-budget", reasoningBudget] }
+        // --reasoning-budget 是每请求的 thinking token 上限：图像模型不产 token
+        if !isImage, !reasoningBudget.isEmpty, Service.flagAvailable("--reasoning-budget") { a += ["--reasoning-budget", reasoningBudget] }
         if noPreventSleep, Service.flagAvailable("--no-prevent-sleep") { a += ["--no-prevent-sleep"] }
         if skipMemPreflight, Service.flagAvailable("--skip-mem-preflight") { a += ["--skip-mem-preflight"] }
         if !osReserveGib.isEmpty, Service.flagAvailable("--os-reserve-gib") { a += ["--os-reserve-gib", osReserveGib] }
-        if dspark, Service.flagAvailable("--dspark") { a += ["--dspark"] }
+        if !isImage, dspark, Service.flagAvailable("--dspark") { a += ["--dspark"] }
         // ── mlx-serve 26.11.x 新增。同样逐项 flagAvailable 过滤，老引擎静默降级。
         // 外露项：--no-plugins（插件排障）；其余为隐藏项，手改 config.json 仍生效。
         if noPlugins, Service.flagAvailable("--no-plugins") { a += ["--no-plugins"] }
         if !shutdownPersistSecs.isEmpty, Service.flagAvailable("--shutdown-persist-secs") {
             a += ["--shutdown-persist-secs", shutdownPersistSecs]
         }
-        if ane, Service.flagAvailable("--ane") { a += ["--ane"] }
-        // --ane-slots 依赖 --ane：没开 ANE 时不传，避免无效/报错组合
-        if ane, !aneSlots.isEmpty, Service.flagAvailable("--ane-slots") { a += ["--ane-slots", aneSlots] }
-        if int8Qk, Service.flagAvailable("--int8-qk") { a += ["--int8-qk"] }
-        // 三态开关："on"/"off" 分别对应正/负向拼写，留空不传（用引擎默认）
-        if w8a8 == "on", Service.flagAvailable("--w8a8") { a += ["--w8a8"] }
-        if w8a8 == "off", Service.flagAvailable("--no-w8a8") { a += ["--no-w8a8"] }
-        if lmHeadMxfp8 == "on", Service.flagAvailable("--lm-head-mxfp8") { a += ["--lm-head-mxfp8"] }
-        if lmHeadMxfp8 == "off", Service.flagAvailable("--no-lm-head-mxfp8") { a += ["--no-lm-head-mxfp8"] }
-        if !mtpMinDepth.isEmpty, Service.flagAvailable("--mtp-min-depth") { a += ["--mtp-min-depth", mtpMinDepth] }
-        if noPrefixCacheRam, Service.flagAvailable("--no-prefix-cache-ram") { a += ["--no-prefix-cache-ram"] }
+        if !isImage, ane, Service.flagAvailable("--ane") { a += ["--ane"] }
+        // --ane-slots 依赖 --ane：没开 ANE 时不传，避免无效/报错组合。
+        // （--ane 是把 dense qwen3_5/Qwen3 **文本**包整个搬上 ANE，与下面的
+        //   --ane-image 是两种机制，互不相干。）
+        if !isImage, ane, !aneSlots.isEmpty, Service.flagAvailable("--ane-slots") { a += ["--ane-slots", aneSlots] }
+        if !isImage, int8Qk, Service.flagAvailable("--int8-qk") { a += ["--int8-qk"] }
+        // ── 图像（媒体 DiT）专属参数：只在当前包确实是图像模型时才拼，
+        // chat 模型下即使手改了 config.json 也不传（与菜单的 .imageOnly 门同源）。
+        // --w8a8 三态："on"/"off" 分别对应正/负向拼写，留空不传（用引擎默认 ——
+        // M5 级 GPU + 64GiB RAM 上引擎已默认开，本机就属于这一档）。
+        if isImage, w8a8 == "on", Service.flagAvailable("--w8a8") { a += ["--w8a8"] }
+        if isImage, w8a8 == "off", Service.flagAvailable("--no-w8a8") { a += ["--no-w8a8"] }
+        // --ane-image：把图像 DiT 每个 block 的 MLP 拿一份到 ANE 与 GPU 并行（有损）。
+        if isImage, aneImage, Service.flagAvailable("--ane-image") { a += ["--ane-image"] }
+        // --ane-split：强制媒体 offload 的 ANE 份额（0..1），不按模型校准。
+        if isImage, !aneSplit.isEmpty, Service.flagAvailable("--ane-split") { a += ["--ane-split", aneSplit] }
+        // --max-concurrent：请求队列规模（引擎默认 1）
+        if isImage, !maxConcurrent.isEmpty, Service.flagAvailable("--max-concurrent") {
+            a += ["--max-concurrent", maxConcurrent]
+        }
+        if !isImage, lmHeadMxfp8 == "on", Service.flagAvailable("--lm-head-mxfp8") { a += ["--lm-head-mxfp8"] }
+        if !isImage, lmHeadMxfp8 == "off", Service.flagAvailable("--no-lm-head-mxfp8") { a += ["--no-lm-head-mxfp8"] }
+        if !isImage, !mtpMinDepth.isEmpty, Service.flagAvailable("--mtp-min-depth") { a += ["--mtp-min-depth", mtpMinDepth] }
+        if !isImage, noPrefixCacheRam, Service.flagAvailable("--no-prefix-cache-ram") { a += ["--no-prefix-cache-ram"] }
         if warmupFull, Service.flagAvailable("--warmup-full") { a += ["--warmup-full"] }
-        if !llamaMtpDrafts.isEmpty, Service.flagAvailable("--llama-mtp-drafts") { a += ["--llama-mtp-drafts", llamaMtpDrafts] }
-        if !llamaUbatch.isEmpty, Service.flagAvailable("--llama-ubatch") { a += ["--llama-ubatch", llamaUbatch] }
+        if !isImage, !llamaMtpDrafts.isEmpty, Service.flagAvailable("--llama-mtp-drafts") { a += ["--llama-mtp-drafts", llamaMtpDrafts] }
+        if !isImage, !llamaUbatch.isEmpty, Service.flagAvailable("--llama-ubatch") { a += ["--llama-ubatch", llamaUbatch] }
         // 消融二项必须成对（引擎要求同时给，key 文件需 0600、≥32 字节），缺一只好不传
         if !ablationProfiles.isEmpty, !ablationKeyFile.isEmpty,
            Service.flagAvailable("--ablation-profiles"), Service.flagAvailable("--ablation-key-file") {
@@ -3005,8 +3176,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     var statusItem: NSStatusItem!
     var cfg = Config.load()
     var st = Status()
-    /// 模型清单缓存（见 installedModels）
-    private var modelListCache: (at: Date, list: [String])?
+    /// 模型清单缓存（见 installedModels）。缓存**带分区的条目**：mlx 的图像/文本分组
+    /// 只能来自同一次 `mlx-serve list`，若只缓存名字就得再跑一次进程（或丢掉分组信息）。
+    private var modelListCache: (at: Date, list: [ModelEntry])?
     var timer: Timer?
     var starting = false
     /// 后台优雅停机中（与 starting 同一套过渡态纪律，只在主线程读写）。
@@ -3468,11 +3640,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// 探测失败（`serve --help` 都问不到）时**保持全部可用**：fail open。
     /// 宁可让用户能点，也不要因为问不到引擎就把他存好的配置判成无效。
     ///
-    /// `cap` 是第二道门：**模型包自带的能力**。引擎认识 flag ≠ 模型有对应部件，
+    /// `cap` 是第二道门：**模型包自带的能力/分区**。引擎认识 flag ≠ 模型有对应部件，
     /// 例如 `--mtp` 引擎认识、但模型没带头时开了也白开。传了 cap 就同时按
     /// "磁盘上的包"置灰，并在可用时于菜单顶部显示探测结果（可视化）。
+    ///
+    /// 变参而非单值：一项可能同时受两道模型门约束（`--mtp` 既要包里有 MTP 头、
+    /// 又必须是文本模型）。**全部通过**才算可用，第一条不通过的门给出它自己的理由。
     private func gatedSubmenu(_ title: String, tag: Int, items: [NSMenuItem],
-                              cap: ModelCapGate? = nil) -> NSMenuItem {
+                              cap: ModelCapGate...) -> NSMenuItem {
         // 门一：引擎认不认这个 flag
         if let flag = flagForTag(tag), Service.flagsProbed, !Service.flagAvailable(flag) {
             var header: [NSMenuItem] = [disabled("Engine \(Service.installedVersion() ?? "?") has no \(flag)")]
@@ -3485,30 +3660,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return submenuItem(title, items: header + items)
         }
 
-        // 门二：模型包里有没有这个部件（按当前引擎取包路径 —— Splash 的
-        // --disable-ane 也走这道门，不能再写死 mlx 侧路径）
-        if let cap {
+        // 门二：模型包里有没有这个部件 / 属不属于这个分区（按当前引擎取包路径 ——
+        // Splash 的 --disable-ane 也走这道门，不能再写死 mlx 侧路径）
+        if !cap.isEmpty {
             let caps = modelCaps(currentModelPackPath)
-            if !cap.present(in: caps) {
-                var header: [NSMenuItem] = [disabled(cap.missingReason)]
+            if let missing = cap.first(where: { !$0.present(in: caps) }) {
+                var header: [NSMenuItem] = [disabled(missing.missingReason)]
                 header.append(.separator())
                 for it in items where !it.isSeparatorItem { it.isEnabled = false }
                 return submenuItem(title, items: header + items)
             }
-            // 可用：把探测结果亮出来，让用户看见"为什么这项能选"
-            return submenuItem(title, items: [disabled(cap.presentNote), .separator()] + items)
+            // 可用：把探测结果逐条亮出来，让用户看见"为什么这项能选"
+            return submenuItem(title, items: cap.map { disabled($0.presentNote) }
+                                               + [.separator()] + items)
         }
         return submenuItem(title, items: items)
     }
 
     /// 参数对**模型包自带部件**的依赖。和 `kMlxGatedParams`（引擎能力）是两条独立门控。
+    ///
+    /// `.chatOnly` / `.imageOnly` 是**模型分区**门（不是部件门）：mlx-serve 同一个引擎
+    /// 既服务文本 LLM 也服务图像扩散包，但两类的可用参数集合几乎不重叠 ——
+    /// --ctx-size / 前缀缓存 / MTP / 思考预算都是解码器专属，对图像 DiT 毫无意义
+    /// （而且会白占十几 GB 内存）；反过来 --ane-image / --w8a8 只作用于媒体 DiT。
+    /// 两道门与 serveArguments 的拼装分支**同源**（都读 ModelCaps.isImage），
+    /// 保证"菜单置灰的项绝不会被拼进命令行"这条既有纪律不被破坏。
     enum ModelCapGate {
-        case mtp, vision, denseFfn
+        case mtp, vision, denseFfn, chatOnly, imageOnly
         func present(in caps: ModelCaps) -> Bool {
             switch self {
-            case .mtp:      return caps.mtp
-            case .vision:   return caps.vision
-            case .denseFfn: return caps.denseFfn
+            case .mtp:       return caps.mtp
+            case .vision:    return caps.vision
+            case .denseFfn:  return caps.denseFfn
+            case .chatOnly:  return !caps.isImage      // 文本模型才可用的参数
+            case .imageOnly: return caps.isImage       // 图像模型才可用的参数
             }
         }
         var missingReason: String {
@@ -3516,6 +3701,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             case .mtp:      return "Model pack ships no MTP head (no mtp/ sidecar, no *.mtp.* tensors)"
             case .vision:   return "Model pack ships no vision tower"
             case .denseFfn: return "MoE pack detected — ANE FFN split only applies to dense models (needs dense_ffn)"
+            case .chatOnly: return "Image model selected — this text-generation option does not apply (it would only waste memory)"
+            case .imageOnly: return "Chat/completion model selected — this option only applies to image (media DiT) models"
             }
         }
         var presentNote: String {
@@ -3524,6 +3711,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             case .vision:   return "Model pack: vision tower detected"
             // 措辞兼容 fail-open：探不到包时也算"未发现 MoE 证据"，不谎称已确认 dense
             case .denseFfn: return "ANE split applies to dense models (no MoE experts detected)"
+            case .chatOnly: return "Model pack: text generation partition (chat/completion)"
+            case .imageOnly: return "Model pack: image partition (media DiT)"
             }
         }
     }
@@ -3655,19 +3844,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         invalidateModelCapsCache()   // 换了模型包，MTP/视觉探测结果必须重算
     }
 
+    /// 主菜单 Model 子菜单的条目。
+    ///
+    /// **mlx 按分区分组**：同一个引擎既服务文本模型又服务图像模型，混在一列里
+    /// 用户无法分辨哪个能用（两者的参数集合几乎不重叠，选错分区连服务都起不来）。
+    /// 分组用 sectionHeader 做出视觉层级，与 Settings 里的分组同一套手法。
+    ///
+    /// splash / mfluxible **不分组**：它们各自只服务一种模型（splash 只跑文本，
+    /// mfluxible 只跑图像），加分组标题只是白占一行、还会改动既有菜单布局。
     private func modelItems() -> [NSMenuItem] {
-        let models = installedModels()
-        var items = models.map { m -> NSMenuItem in
-            let it = NSMenuItem(title: m, action: #selector(pickModel(_:)), keyEquivalent: "")
+        // .other（embedding/vision/audio/text）不进任何一组：两个 LLM 引擎都服务不了它们，
+        // 列出来等于让用户选到一个起不来的服务（与上一版 TYPE 白名单同一立场）。
+        let entries = installedModels()
+
+        func modelItem(_ name: String) -> NSMenuItem {
+            let it = NSMenuItem(title: name, action: #selector(pickModel(_:)), keyEquivalent: "")
             it.target = self
-            it.representedObject = m
-            it.state = (m == currentModel) ? .on : .off
+            it.representedObject = name
+            it.state = (name == currentModel) ? .on : .off
             return it
         }
+
+        var items: [NSMenuItem] = []
+        if activeEngine == .mlx {
+            let chat  = entries.filter { $0.kind == .chat  }.map { $0.name }
+            let image = entries.filter { $0.kind == .image }.map { $0.name }
+            // 空组**整组不显示**（含标题行）：留一个灰色 "(none)" 只会让人误以为
+            // 是菜单坏了或者模型被吞了；两组都空时下面那条 "(no downloaded models)"
+            // 已经把话说清楚。
+            if !chat.isEmpty {
+                items += section("Chat models", first: true, chat.map(modelItem))
+            }
+            if !image.isEmpty {
+                items += section("Image models", first: chat.isEmpty, image.map(modelItem))
+            }
+        } else {
+            items = entries.map { modelItem($0.name) }
+        }
+
         // 本机一个模型都没下载时给一条禁用信息行（disabled() 自带 kInfoTag，与文件里
         // 其他信息行同款），让用户知道是"库是空的"而不是菜单坏了；Custom 手填入口照旧。
         // 配置模型未下载时这里没有勾选项 —— 预期行为，状态栏 KPI 行仍显示配置模型名。
-        if models.isEmpty { items.append(disabled("(no downloaded models)")) }
+        if items.isEmpty { items.append(disabled("(no downloaded models)")) }
         items.append(.separator())
         let label: String
         switch activeEngine {
@@ -3851,8 +4069,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// 每一项都过 `gatedSubmenu` —— 引擎 `--help` 里没有该 flag 就整组置灰。
     /// 分组与 Splash 同一套意图口径；Prefix cache 单独成组（内存层/SSD 层是同一缓存
     /// 的两个维度，拆开会把它们稀释掉）。26.11.3 升级后隐藏了条数/驱逐等排障旋钮。
+    ///
+    /// **按模型分区门控**（本次新增）：选中图像模型时，chat 专属项整组置灰并给出
+    /// 理由（cap: .chatOnly）；选中 chat 模型时图像专属项同样置灰（cap: .imageOnly）。
+    /// 选「置灰 + 说明」而不是「整组不显示」：
+    ///   - 用户能看见"这些参数存在，只是当前模型不适用"，而不是以为自己少装了什么；
+    ///   - 菜单结构稳定，切换模型时不会出现整块条目忽隐忽现（那会让人以为菜单坏了）；
+    ///   - 与既有的 cap 门控（--mtp 缺头 / --no-vision 缺视觉塔）完全同一套机制，
+    ///     没有第二套"隐藏"逻辑要维护。
+    /// 顶部另加一行分区说明，把"为什么这一大片是灰的"一次讲清。
     private func mlxSettingsItems() -> [NSMenuItem] {
         var items: [NSMenuItem] = []
+        // 分区判定与 serveArguments 同源（都走 modelCaps(...).isImage）：
+        // 菜单置灰的项绝不会被拼进命令行，反之亦然。
+        let isImage = modelCaps(currentModelPackPath).isImage
+        items.append(disabled(isImage
+            ? "Image model selected — chat-only options below are greyed out and NOT passed to mlx-serve"
+            : "Chat/completion model selected — image-only options below are greyed out and NOT passed to mlx-serve"))
+        items.append(.separator())
 
         // 隐藏项说明（原则 A）：--max-resident-mem / --os-reserve-gib / --skip-mem-preflight /
         // --prefix-cache-entries / --idle-evict-secs / --drafter / --mtp-greedy-tail /
@@ -3860,18 +4094,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // 不再进菜单，但 MLXConfig 字段、tag、kMlxGatedParams 门控与拼装全保留 ——
         // 手改 config.json 仍生效。
         items += section("Memory & context", first: true, [
+            // --ctx-size / --kv-quant / --ple-gpu 都是解码器语义（KV 缓存、n-gram PLE 表），
+            // 图像扩散包没有 token 序列，拼上去只是白占内存 → cap: .chatOnly。
             gatedSubmenu("Context  --ctx-size", tag: kTagMlxCtx, items: choiceItems(
                 current: cfg.mlx.ctxSize,
                 options: [("", "auto (budgeted from model + GPU memory)"),
                           ("32768", "32K"), ("65536", "64K"),
                           ("131072", "128K"), ("262144", "256K")],
-                customLabel: "Custom… (e.g. 96K)", tag: kTagMlxCtx)),
+                customLabel: "Custom… (e.g. 96K)", tag: kTagMlxCtx), cap: .chatOnly),
             gatedSubmenu("KV cache quant  --kv-quant", tag: kTagMlxKvQuant, items: choiceItems(
                 current: cfg.mlx.kvQuant,
                 options: [("off", "off (default)"), ("4", "4-bit"), ("8", "8-bit")],
-                customLabel: "Custom…", tag: kTagMlxKvQuant)),
+                customLabel: "Custom…", tag: kTagMlxKvQuant), cap: .chatOnly),
             // 本机默认 1：单个 Flash-Next 就 ~75GB，128GB 装不下第二个大模型，
             // 设 1 避免 LRU 反复驱逐/重载；小模型用户可自行改回 3。
+            // 常驻模型数是服务级配置（不分模型类型），图像模型同样适用 → 不加 cap。
             gatedSubmenu("Max resident models  --max-resident-models", tag: kTagMlxResident, items: choiceItems(
                 current: cfg.mlx.maxResidentModels,
                 options: [("", "Engine default (3)"),
@@ -3886,7 +4123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 on: cfg.mlx.pleGpu,
                 onLabel: "Keep PLE table on GPU (+~30 GB resident, negligible speed gain on this pack)",
                 offLabel: "Read PLE table from disk (default)",
-                tag: kTagMlxPleGpu)),
+                tag: kTagMlxPleGpu), cap: .chatOnly),
             // 电源语义与 Splash 侧 --allow-idle-sleep 对齐：默认推理期间阻止空闲睡眠
             gatedSubmenu("Idle sleep during inference  --no-prevent-sleep", tag: kTagMlxNoPreventSleep, items: boolItems(
                 on: !cfg.mlx.noPreventSleep,
@@ -3901,51 +4138,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         items += section("Prefix cache", [
             // 内存层预算：引擎默认只给 2GB（hybrid/Qwen3.5+、sliding-ring、qwen4_exp
             // 会自动抬到一个会话的工作上下文若更大）。本机默认显式 16GB，抬得更高。
+            // 图像模型上这两层是纯浪费（16GB RAM + 32GB SSD 白白分配），故 cap: .chatOnly。
             gatedSubmenu("Prefix cache memory  --prefix-cache-mem", tag: kTagMlxPrefixMem, items: choiceItems(
                 current: cfg.mlx.prefixCacheMem,
                 options: [("", "Engine default (2GB; hybrid/qwen4_exp raise to session size)"),
                           ("4GB", "4GB"), ("8GB", "8GB"), ("16GB", "16GB (local default)")],
-                customLabel: "Custom… (e.g. 6GB)", tag: kTagMlxPrefixMem)),
+                customLabel: "Custom… (e.g. 6GB)", tag: kTagMlxPrefixMem), cap: .chatOnly),
             // 本机默认 32GB：SSD 层让前缀跨重启存活（官方 11K-token 重启 TTFT 5.9s→0.7s）。
             // 停机落盘窗口由 Service.stop 按 --shutdown-persist-secs（默认 45s）覆盖。
             gatedSubmenu("Prefix cache SSD  --prefix-cache-disk", tag: kTagMlxPrefixDisk, items: choiceItems(
                 current: cfg.mlx.prefixCacheDisk,
                 options: [("", "Off (engine default)"),
                           ("4GB", "4GB"), ("10GB", "10GB"), ("32GB", "32GB (local default)")],
-                customLabel: "Custom… (e.g. 10GB)", tag: kTagMlxPrefixDisk)),
+                customLabel: "Custom… (e.g. 10GB)", tag: kTagMlxPrefixDisk), cap: .chatOnly),
         ])
 
         items += section("Model & decoding", [
             // MTP 投机解码。三态而非布尔。26.11.3 起 Metal（Mac）上头加载即默认开
             // （dense 与 MoE 皆然），"auto" 与 "on" 在 Mac 上等价；显式传 --mtp
             // 保留给 26.9.x 及更早（那里 MoE 默认关）。关仍只有 --no-mtp 一条路。
-            // 第二道门是模型包真带头（cap: .mtp），没带头整组置灰并说明原因。
+            // 两道模型门：包里真带头（.mtp），且是文本模型（.chatOnly）。
             gatedSubmenu("MTP speculative  --mtp", tag: kTagMlxMTP, items: choiceItems(
                 current: cfg.mlx.mtpMode,
                 options: [("on", "On (engine default on Mac)"),
                           ("auto", "Auto — engine default (on when a head is loaded)"),
                           ("off", "Off — pass --no-mtp")],
-                customLabel: "", tag: kTagMlxMTP, custom: false), cap: .mtp),
-            // PLD：引擎默认开，这里只给"强制关"的出口
+                customLabel: "", tag: kTagMlxMTP, custom: false), cap: .mtp, .chatOnly),
+            // PLD：引擎默认开，这里只给"强制关"的出口。n-gram 投机对图像模型无意义。
             gatedSubmenu("Prompt lookup decoding  --no-pld", tag: kTagMlxPLD, items: boolItems(
                 on: cfg.mlx.enablePLD,
                 onLabel: "Enabled (engine default)",
                 offLabel: "Force-disable --no-pld",
-                tag: kTagMlxPLD)),
+                tag: kTagMlxPLD), cap: .chatOnly),
+            // 图像包里的视觉塔（如 Qwen-Image-2.1 的 Qwen3VL）是它的**文本编码器**，
+            // 关掉模型就跑不起来 —— 所以这一项在图像模型下也置灰（.chatOnly）。
             gatedSubmenu("Vision  --no-vision", tag: kTagMlxVision, items: boolItems(
                 on: !cfg.mlx.noVision,
                 onLabel: "Load the vision encoder",
                 offLabel: "Skip it --no-vision (saves memory)",
-                tag: kTagMlxVision), cap: .vision),
+                tag: kTagMlxVision), cap: .vision, .chatOnly),
             gatedSubmenu("Reasoning budget  --reasoning-budget", tag: kTagMlxReasoningBudget, items: choiceItems(
                 current: cfg.mlx.reasoningBudget,
                 options: [("", "Unlimited (default)"),
                           ("4096", "4096 thinking tokens"), ("8192", "8192"),
                           ("16384", "16384")],
-                customLabel: "Custom… (token count)", tag: kTagMlxReasoningBudget)),
+                customLabel: "Custom… (token count)", tag: kTagMlxReasoningBudget), cap: .chatOnly),
         ])
         // Metrics 不在这里出现：它被强制打开（见 MLXConfig.serveArguments）。
         // 菜单的运行信息栏要靠它取数，做成开关只会让用户把自己看瞎。
+
+        // ── 图像（媒体 DiT）专属。四项语义取自 26.11.3 --help 原文：
+        //   --ane-image    把图像 DiT 每个 block 的 MLP 拿一份到 ANE 与 GPU 并行（int8/fp16 有损，
+        //                  默认关；帮助原文点名 Krea / MiniMax-H3 / ACE-Step；
+        //                  首次请求校准一次 share（~1s）后复用）
+        //   --ane-split    强制媒体 offload 的 ANE 份额（0..1），不按模型校准
+        //   --w8a8         图像/视频/音乐/3D DiT 的 linear 层用 rotated per-row int8×int8
+        //                  跑在 Neural Accelerators（有损、更快）；M5 级 GPU + 64GiB RAM
+        //                  上引擎**默认已开**（本机 M5 Max 128GB 正属此档），低于此配置才需显式开
+        //   --max-concurrent  请求队列规模（n+32 个等待后新请求阻塞），默认 1
+        // 这一组只在图像模型下可用；chat 模型下整组置灰并说明（.imageOnly）。
+        items += section("Image model (media DiT)", [
+            gatedSubmenu("ANE image offload  --ane-image", tag: kTagMlxAneImage, items: boolItems(
+                on: cfg.mlx.aneImage,
+                onLabel: "Run a share of each image DiT block's MLP on the Neural Engine (lossy int8/fp16)",
+                offLabel: "GPU only (default; share is calibrated once per Mac and model)",
+                tag: kTagMlxAneImage), cap: .imageOnly),
+            gatedSubmenu("ANE split share  --ane-split", tag: kTagMlxAneSplit, items: choiceItems(
+                current: cfg.mlx.aneSplit,
+                options: [("", "Calibrated per model (engine default)"),
+                          ("0.25", "0.25 — quarter of the media MLP on ANE"),
+                          ("0.5", "0.5"), ("0.75", "0.75")],
+                customLabel: "Custom… (0..1)", tag: kTagMlxAneSplit), cap: .imageOnly),
+            // --w8a8 三态。留空 = 用引擎默认（M5 级 GPU + 64GiB RAM 上默认就是开的），
+            // 所以档位里必须把"引擎默认"和"显式开/关"分开写清楚，
+            // 否则用户以为选了 off 就一定关、选了 on 就一定更快。
+            gatedSubmenu("W8A8 DiT linears  --w8a8", tag: kTagMlxW8a8, items: choiceItems(
+                current: cfg.mlx.w8a8,
+                options: [("", "Engine default (ON for M5-class GPU with 64 GiB+ RAM)"),
+                          ("on", "Force on --w8a8 (rotated per-row int8×int8 on Neural Accelerators)"),
+                          ("off", "Force off --no-w8a8 (exact, slower, more memory)")],
+                customLabel: "", tag: kTagMlxW8a8, custom: false), cap: .imageOnly),
+            gatedSubmenu("Concurrent requests  --max-concurrent", tag: kTagMlxMaxConcurrent, items: choiceItems(
+                current: cfg.mlx.maxConcurrent,
+                options: [("", "Engine default (1)"),
+                          ("1", "1 — one generation at a time"),
+                          ("2", "2"), ("4", "4 — queue grows to n + 32 waiters")],
+                customLabel: "Custom… (queue size)", tag: kTagMlxMaxConcurrent), cap: .imageOnly),
+        ])
 
         items += section("Serving", [
             gatedSubmenu("Port  --port", tag: kTagMlxPort, items: choiceItems(
@@ -3984,25 +4263,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         ])
 
         // GGUF 路由：safetensors 模型永远走原生 MLX 引擎，这一组只影响 .gguf 输入。
+        // .gguf 是**文本模型**的分发格式（图像包全是 safetensors + diffusers 布局），
+        // 所以整组同属 chat 专属 —— 与 serveArguments 的 !isImage 守卫一一对应。
         items += section("GGUF serving", [
             gatedSubmenu("Engine  --engine", tag: kTagMlxEngine, items: choiceItems(
                 current: cfg.mlx.ggufEngine,
                 options: [("", "auto (route by file metadata)"),
                           ("ds4", "ds4 — embedded engine (DSv4/Qwen3.8/GLM5.x quants)"),
                           ("llama", "llama.cpp — everything else")],
-                customLabel: "", tag: kTagMlxEngine, custom: false)),
+                customLabel: "", tag: kTagMlxEngine, custom: false), cap: .chatOnly),
             gatedSubmenu("Serve GGUF on MLX  --mlx-gguf", tag: kTagMlxMlxGguf, items: boolItems(
                 on: cfg.mlx.mlxGguf,
                 onLabel: "EXPERIMENTAL — MLX instead of llama.cpp",
                 offLabel: "llama.cpp (default)",
-                tag: kTagMlxMlxGguf)),
+                tag: kTagMlxMlxGguf), cap: .chatOnly),
             // DeepSeek-V4 专属草稿级（常驻 ~11GB）。26.11.3 起自带 stage 的包
             // （如 Pruned192）默认就跑 DSpark（除非 --no-mtp），此 flag 主要面向旧包。
+            // 文本模型专属（图像 DiT 没有草稿级）→ cap: .chatOnly，与 serveArguments 守卫一致。
             gatedSubmenu("DSpark stages  --dspark", tag: kTagMlxDspark, items: boolItems(
                 on: cfg.mlx.dspark,
                 onLabel: "On — DSpark drafts (~11 GB resident; packs shipping stages run them by default)",
                 offLabel: "Off (default; only affects packs without their own stages)",
-                tag: kTagMlxDspark)),
+                tag: kTagMlxDspark), cap: .chatOnly),
         ])
 
         return items
@@ -4306,22 +4588,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// 按引擎分发：能用引擎自己的 list 就用（口径和引擎一致），
     /// 没有这个命令的（Splash 只有 serve/claude/opencode/codex/hermes）才退回扫目录。
-    fileprivate func installedModels() -> [String] {
+    /// 返回**带分区**的条目（见 ModelEntry）：mlx 一个引擎同时服务文本与图像模型，
+    /// 菜单必须分组显示，所以清单本身就得带上类型 —— 而不是分两次跑 `mlx-serve list`。
+    fileprivate func installedModels() -> [ModelEntry] {
         // 菜单每次重建都会走到这里，而 MLX 分支要跑 `mlx-serve list`（一个进程）。
         // 刷新频率提到 1 秒后，每秒起一个进程就太浪费了 —— 模型库很少变，缓存 60 秒。
         // 换引擎 / 换模型 / 换模型目录时会主动失效（见 invalidateModelList）。
         if let c = modelListCache, Date().timeIntervalSince(c.at) < 60 { return c.list }
-        let list: [String]
+        let list: [ModelEntry]
         switch activeEngine {
         case .mlx:    list = mlxInstalledModels()
-        case .splash: list = splashInstalledModels()
+        // Splash 只服务文本生成（图像包在扫描阶段就被排除），整表标 .chat
+        case .splash: list = splashInstalledModels().map { ModelEntry(name: $0, kind: .chat) }
         // 图像引擎与两个 LLM 引擎同一原则：只列本机已下载的。
         // 探测在后台 tick 里做（要 spawn python），这里只读缓存，绝不阻塞主线程。
-        case .mfluxible: list = mfluxibleInstalledModels()
+        case .mfluxible: list = mfluxibleInstalledModels().map { ModelEntry(name: $0, kind: .image) }
         }
         modelListCache = (Date(), list)
         return list
     }
+
+    /// 只取名字（丢弃分区）的便捷入口：给不需要分组的调用点用。
+    fileprivate func installedModelNames() -> [String] { installedModels().map { $0.name } }
 
     private func invalidateModelList() {
         modelListCache = nil
@@ -4351,12 +4639,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// mlx-serve 自带 `list` 子命令，输出是 `NAME  TYPE  SIZE` 表格。
     /// 命令失败（引擎没装 / 被换过）时退回扫 <models>/<org>/<repo>。
-    /// **chat 菜单只列文本生成模型**：TYPE 白名单只保留 chat/completion，
-    /// image/embedding/vision/audio 等一律排除——图像权重同样躺在模型库里，
-    /// 不过滤就会泄漏进 LLM 菜单（与 HF 缓存扫描泄漏同一根因）。
-    private func mlxInstalledModels() -> [String] {
+    ///
+    /// **按 TYPE 分区返回**（见 ModelEntry / ModelKind）：chat/completion → .chat，
+    /// image → .image，其余（embedding/vision/audio/text 与未来新增类型）→ .other，
+    /// 由 modelItems 丢掉。这是上一版「白名单只留 chat、直接过滤 image」的升级：
+    /// 过滤虽然挡住了图像权重混进 LLM 菜单，但用户从此**选不到**图像模型
+    /// （而 mlx-serve 本来就正经支持它们，如 MiniMax-H3 / Qwen-Image-2.1）。
+    /// 分组隔离同样解决混排问题，且两边都可选。
+    ///
+    /// 纪律不变：**只列 `list` 实际输出的包**（或退回扫盘时只列盘上真有的包），
+    /// 绝不列引擎支持的幻影清单。
+    private func mlxInstalledModels() -> [ModelEntry] {
         let fm = FileManager.default
-        var out = Set<String>()
+        // 用字典而非 Set 去重：同名条目以先出现的 TYPE 为准（list 输出不会重名，
+        // 这里是防御性写法，避免引擎某天重复打印时产生两条一模一样的菜单项）。
+        var out: [String: ModelKind] = [:]
 
         let r = run(engineBin, ["list"])
         if r.status == 0 {
@@ -4373,23 +4670,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 // 避免把尺寸误读成类型而误杀 chat 模型。
                 if cols.count >= 2, !cols[1].isEmpty,
                    cols[1].allSatisfy({ $0.isLetter || $0 == "-" }) {
-                    // 白名单：chat 菜单只保留 chat/completion；其余已知类型（image/embedding/
-                    // vision/audio/text）与未来新增类型都排除——宁缺毋滥，非文本生成模型不进 chat 菜单。
-                    let type = cols[1].lowercased()
-                    if type == "chat" || type == "completion" { out.insert(name) }
+                    if out[name] == nil { out[name] = ModelKind(listType: cols[1]) }
                     continue
                 }
-                // TYPE 缺失 / 无法解析的兜底：按盘上包 marker 判定，只有正向读到扩散管线
-                // （model_index.json 含 _class_name）才排除，否则保留。选「marker 判定」而非
-                // 「保守排除」，是因为老版 list 只输出 NAME 一列，保守排除会把整个 chat 菜单
-                // 清空（误杀正常 chat 模型）；marker 判定对老输出保持既有行为、只拦图像包。
-                if !isDiffusionPipelinePackage(at: mlxModelsDir.appendingPathComponent(name)) {
-                    out.insert(name)
+                // TYPE 缺失 / 无法解析的兜底：按盘上包 marker 判分区（model_index.json 的
+                // 扩散管线，或 config.json 的 image 分区 —— 见 isImageModelPackage）。
+                // 选「marker 判定」而非「保守排除」，是因为老版 list 只输出 NAME 一列，
+                // 保守排除会把整个 chat 菜单清空（误杀正常 chat 模型）；marker 判定
+                // 对老输出保持既有行为，同时让图像包落到正确的那一组。
+                if out[name] == nil {
+                    out[name] = isImageModelPackage(at: mlxModelsDir.appendingPathComponent(name))
+                        ? .image : .chat
                 }
             }
         }
 
         if out.isEmpty {
+            // 兜底扫盘只在 `list` 完全没给出可解析的条目时才做（引擎没装 / 被换过 /
+            // 输出格式彻底变了）。**注意不能改成「没有 chat 模型就扫盘」**：那样
+            // 引擎如实报告 embedding/audio 时会被扫盘分支重新标成 chat，反而制造误混。
             if let owners = try? fm.contentsOfDirectory(atPath: mlxModelsDir.path) {
                 for owner in owners where !owner.hasPrefix(".") {
                     let dir = mlxModelsDir.appendingPathComponent(owner)
@@ -4404,9 +4703,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                             // *.safetensors）：模型库里混放的非模型目录（如 WorkBuddy/files）
                             // 旧逻辑会当成幻影模型列进菜单，这里一并排除（同一根因的扫描无判定问题）。
                             guard looksLikeModelPackage(at: pkg) else { continue }
-                            // 图像扩散包不进 LLM chat 菜单（与 list 分支共用同一判定，单一真相）。
-                            if isDiffusionPipelinePackage(at: pkg) { continue }
-                            out.insert("\(owner)/\(name)")
+                            // 按 marker 分区（与 list 分支的兜底共用 isImageModelPackage，单一真相）：
+                            // 图像包落进图像组而不是被丢掉 —— 分组已经隔离了混排风险，
+                            // 且这条兜底路径同样不该让用户选不到图像模型。
+                            out["\(owner)/\(name)"] = isImageModelPackage(at: pkg) ? .image : .chat
                         }
                     }
                 }
@@ -4415,7 +4715,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
         // 只列本机真实已下载的模型：配置模型不再强插 ——
         // 没下载就不该出现在菜单里（无勾选是预期行为，状态栏 KPI 行仍显示配置名）。
-        return out.sorted()
+        // 排序按名字（稳定、可预期）；.other 类型交给 modelItems 丢掉。
+        return out.keys.sorted().map { ModelEntry(name: $0, kind: out[$0] ?? .other) }
     }
 
     private func splashInstalledModels() -> [String] {
@@ -4686,6 +4987,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case kTagMlxLanDiscover:     cfg.mlx.lanDiscover = (v == "on")
         // ── mlx-serve 26.11.x 新增外露项："Load plugins" 对应 on → noPlugins=false
         case kTagMlxNoPlugins:       cfg.mlx.noPlugins = (v == "off")
+        // ── mlx-serve 图像（媒体 DiT）专属外露项。--w8a8 是三态（""/"on"/"off"），
+        // choiceItems 直接给字面值；--ane-image 是布尔（"on"→true）；
+        // --ane-split / --max-concurrent 收档位值（都是封闭枚举里的白名单值，
+        // 自由文本入口的 0..1 / 正整数校验在 pickCustom 做）。
+        // 只有当前是图像模型时菜单才允许点（cap: .imageOnly + validateMenuItem 兜底），
+        // 所以这里不必再判分区 —— 能走到就说明是图像模型。
+        //
+        // 纪律：**给某个 tag 加了 choiceItems/boolItems 档位，就必须在这里登记 case** ——
+        // switch 的兜底分支会直接 return，漏登记不会编译报错，而是让用户的点击被
+        // 静默吞掉（不写 cfg、不 save、不提示重启），菜单上却仍显示可点。
+        case kTagMlxW8a8:            cfg.mlx.w8a8 = v
+        case kTagMlxAneImage:        cfg.mlx.aneImage = (v == "on")
+        case kTagMlxAneSplit:        cfg.mlx.aneSplit = v
+        case kTagMlxMaxConcurrent:   cfg.mlx.maxConcurrent = v
         // ── mfluxible（图像引擎，写入 cfg.mfluxible）。改 model/quantize/lora 任一项后
         // askRestart 会提示重启 —— LoRA/量化是启动时 bake 的，不重启不生效
         case kTagMfluxModel:      cfg.mfluxible.model = v
@@ -4745,6 +5060,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case kTagMlxMaxMtpCtx:       cfg.mlx.maxMtpCtx = v
         case kTagMlxReasoningBudget: cfg.mlx.reasoningBudget = v
         case kTagMlxLanShare:        cfg.mlx.lanShare = v
+        // ── MLX 既有外露项的 free-text 入口。这 7 个 tag 的菜单里一直挂着 Custom… 入口
+        // （customLabel 非空），但 switch 里从来没有对应分支 —— 于是用户的输入被兜底分支
+        // **静默丢弃**：弹窗正常打开、点确定也"成功"了，config.json 却纹丝不动。
+        // kTagMlxKvQuant 更糟：它连 customSpec 都没有 case，弹窗的标题/提示/预填值全部
+        // 落到兜底的 "Custom context length"，等于先给用户一份误导性文案、再把输入丢掉。
+        // 现在逐个登记，并按引擎 --help 的取值约定**当场校验**：非法值拒收并说明原因，
+        // 绝不把会让引擎起不来的值写进配置（与 aneSplit / maxConcurrent 同一纪律）。
+        case kTagMlxCtx:
+            // --ctx-size <n> 收纯整数 token 数；菜单标签/文案允许写 96K、128K，
+            // 这里接受 K/M/G 后缀并归一成整数（与 choiceItems 存的 32768/65536 同一形态）
+            guard let n = parseContextTokens(v) else {
+                alert(title: "Invalid context size", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.mlx.ctxSize = n
+        case kTagMlxKvQuant:
+            // --kv-quant <mode> 是封闭枚举：off (default) / 4 / 8（affine group quantization）
+            let mode = v.trimmingCharacters(in: .whitespaces).lowercased()
+            guard ["off", "4", "8"].contains(mode) else {
+                alert(title: "Invalid KV-cache quantization", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.mlx.kvQuant = mode
+        case kTagMlxResident:
+            // --max-resident-models <n>（引擎默认 3）
+            guard let n = Int(v.trimmingCharacters(in: .whitespaces)), n > 0 else {
+                alert(title: "Invalid max resident models", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.mlx.maxResidentModels = String(n)
+        case kTagMlxPrefixMem:
+            // --prefix-cache-mem <n>{{KB,MB,GB}}（引擎默认 2GB）
+            guard let s = parseEngineSize(v) else {
+                alert(title: "Invalid prefix-cache memory budget", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.mlx.prefixCacheMem = s
+        case kTagMlxPrefixDisk:
+            // --prefix-cache-disk <n>{{KB,MB,GB}}，帮助原文明确 "0/off disables"
+            guard let s = parseEngineSize(v, allowZeroOrOff: true) else {
+                alert(title: "Invalid prefix-cache SSD tier", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.mlx.prefixCacheDisk = s
+        case kTagMlxPort:
+            // 与 Splash / mfluxible 端口同一校验纪律：非法值会让服务起不来、lsof 探测失效
+            guard let n = Int(v.trimmingCharacters(in: .whitespaces)), n >= 1, n <= 65535 else {
+                alert(title: "Invalid port", message: "Expected an integer between 1 and 65535, got \"\(v)\"")
+                return
+            }
+            cfg.mlx.port = String(n)
+        case kTagMlxHost:
+            // --host <ip>。不做 IP 格式校验：引擎也接受主机名，硬校验只会误杀合法值。
+            // 空值无需在这里挡 —— 函数开头的 guard 已经拦掉空输入（askString 返回值
+            // 也已 trim），与 kTagSplashHost 同一处理。
+            cfg.mlx.host = v
+        // ── 图像（媒体 DiT）专属项的 free-text 入口。当场校验，拒收非法值：
+        // 越界的份额/队列规模会让引擎要么放不下 ANE 副本、要么让请求无处排队。
+        case kTagMlxAneSplit:
+            guard let f = Double(v.trimmingCharacters(in: .whitespaces)), f >= 0, f <= 1 else {
+                alert(title: "Invalid ANE split", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.mlx.aneSplit = v.trimmingCharacters(in: .whitespaces)
+        case kTagMlxMaxConcurrent:
+            guard let n = Int(v.trimmingCharacters(in: .whitespaces)), n > 0 else {
+                alert(title: "Invalid max-concurrent", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.mlx.maxConcurrent = String(n)
         // ── mfluxible（图像引擎）的 free-text 入口
         case kTagMfluxModel:      cfg.mfluxible.model = v
         case kTagMfluxLoraPaths:  cfg.mfluxible.loraPaths = v
@@ -4799,6 +5184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case kTagMlxPort:        return ("Custom port", "1-65535, e.g. 11235", cfg.mlx.port)
         case kTagMlxHost:        return ("Custom bind address", "e.g. 0.0.0.0 / 127.0.0.1", cfg.mlx.host)
         case kTagMlxCtx:         return ("Custom context size", "e.g. 32768 / 128K", cfg.mlx.ctxSize)
+        case kTagMlxKvQuant:     return ("Custom KV cache quantization", "off (default), 4, or 8 — affine group quantization bits", cfg.mlx.kvQuant)
         case kTagMlxPrefixDisk:  return ("Custom prefix-cache SSD tier", "e.g. 10GB / 32GB", cfg.mlx.prefixCacheDisk)
         case kTagMlxPrefixMem:   return ("Custom prefix-cache memory budget", "e.g. 4GB / 8GB", cfg.mlx.prefixCacheMem)
         case kTagMlxPrefixEnt:   return ("Custom prefix-cache entries", "e.g. 64 / 128", cfg.mlx.prefixCacheEntries)
@@ -4823,6 +5209,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case kTagMlxMaxMtpCtx:   return ("Custom MTP context ceiling", "tokens, e.g. 65536; 0 = no ceiling", cfg.mlx.maxMtpCtx)
         case kTagMlxReasoningBudget: return ("Custom reasoning budget", "max thinking tokens per request, e.g. 8192", cfg.mlx.reasoningBudget)
         case kTagMlxLanShare:    return ("Custom LAN share list", "all, or model ids separated by commas", cfg.mlx.lanShare)
+        // ── 图像（媒体 DiT）专属
+        case kTagMlxAneSplit:    return ("Custom ANE split share", "Fraction of the media MLP forced onto the Neural Engine, 0..1 (e.g. 0.5)", cfg.mlx.aneSplit)
+        case kTagMlxMaxConcurrent: return ("Custom max-concurrent", "Request queue size, positive integer (engine default 1; waiters = n + 32)", cfg.mlx.maxConcurrent)
         // ── mfluxible（图像引擎）
         case kTagMfluxModel:      return ("Custom model key", "built-in key, e.g. qwen-image-2.1 / flux-dev", cfg.mfluxible.model)
         case kTagMfluxLoraPaths:  return ("LoRA paths", "local .safetensors files, comma-separated", cfg.mfluxible.loraPaths)
@@ -4866,6 +5255,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         default:
             return ("MLX memory limit", "Megabytes, positive integer", "")
         }
+    }
+
+    /// 解析 mlx-serve 的**尺寸型**参数：`<n>{{KB,MB,GB}}`（引擎 --help 的原文约定，
+    /// 用于 --prefix-cache-mem / --prefix-cache-disk / --max-resident-mem）。
+    ///
+    /// 返回规范化后的字符串（大写单位、去掉多余空白），非法返回 nil 由调用方拒收。
+    /// 只放行 KB/MB/GB 三种后缀：引擎帮助里就这三种，放行 TB 之类只会把一个
+    /// 引擎不认的值写进配置、让服务起不来 —— 宁可在菜单上当场拒收并说明。
+    /// - Parameter allowZeroOrOff: 是否接受 `0` / `off`（--prefix-cache-disk 的帮助原文
+    ///   明确 "0/off disables"，用它关掉 SSD 层；内存层没有这个语义）。
+    private func parseEngineSize(_ raw: String, allowZeroOrOff: Bool = false) -> String? {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return nil }
+        if allowZeroOrOff {
+            let lower = v.lowercased()
+            if lower == "off" { return "off" }
+            if v == "0" { return "0" }
+        }
+        // 拆出「数字 + 单位」两段：单位可省略吗？不可以 —— 引擎要求 <n>{{KB,MB,GB}}，
+        // 裸数字的含义不明确，直接拒收比猜一个单位安全。
+        let upper = v.uppercased()
+        guard let unit = ["KB", "MB", "GB"].first(where: { upper.hasSuffix($0) }) else { return nil }
+        let digits = String(upper.dropLast(unit.count)).trimmingCharacters(in: .whitespaces)
+        // 允许小数（如 1.5GB）与整数；引擎帮助里的 <n> 未限定整数，10GB/32GB 都是常见写法
+        guard let n = Double(digits), n > 0 else { return nil }
+        return (n == n.rounded() ? String(Int(n)) : digits) + unit
+    }
+
+    /// 解析**上下文 token 数**（--ctx-size <n>，引擎收纯整数）。
+    /// 菜单档位里写的是 "32K"/"64K"/"128K" 这种人类可读标签，customSpec 的示例文案
+    /// 也写 "e.g. 32768 / 128K"，所以手输必须同时接受两种写法，并**统一归一成纯整数**
+    /// 存进配置 —— 否则同一个含义会出现 "128K" 与 "131072" 两种存法，
+    /// 菜单勾选状态（拿 stored 值与档位 value 比对）就会显示不出勾。
+    private func parseContextTokens(_ raw: String) -> String? {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !v.isEmpty else { return nil }
+        // K/M 后缀：1K=1024，1M=1024K（与菜单档位 32K→32768 的口径一致，不是 1000）
+        if let suffix = ["K", "M"].first(where: { v.hasSuffix($0) }) {
+            let digits = String(v.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            guard let n = Double(digits), n > 0 else { return nil }
+            let multiplier = suffix == "K" ? 1024.0 : 1024.0 * 1024.0
+            let tokens = n * multiplier
+            // token 数必须是整数；1.5K 这种能整除的也接受
+            guard tokens == tokens.rounded(), tokens > 0 else { return nil }
+            return String(Int(tokens))
+        }
+        guard let n = Int(v), n > 0 else { return nil }
+        return String(n)
     }
 
     @objc func setAPIKey() {
@@ -5011,9 +5448,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // 走和 rebuildMenu 同一张 tag→flag 表，保证两处判定范围永远一致
         // （曾经这里只兜底 cache-disk，另外两个同样会被过滤掉的 flag 漏了）。
         if let flag = flagForTag(menuItem.tag), !Service.flagAvailable(flag) { return false }
-        // 模型包没带对应部件的参数同样不许点（与 gatedSubmenu 的第二道门同源）
-        if let gate = capGateForTag(menuItem.tag),
-           !gate.present(in: modelCaps(currentModelPackPath)) { return false }
+        // 模型包没带对应部件 / 不属于对应分区的参数同样不许点（与 gatedSubmenu 的第二道门同源）
+        let caps = modelCaps(currentModelPackPath)
+        if capGatesForTag(menuItem.tag).contains(where: { !$0.present(in: caps) }) { return false }
         return true
     }
 
@@ -5272,7 +5709,7 @@ func runCLI(_ argv: [String]) -> Bool {
             // 扫 HF 缓存的完整快照（缺组件 / .incomplete / 分片缺失 / 非 pinned commit 都不算），
             // 再用引擎自带的 MODELS 表把 repo 反查成 MFLUXIBLE_MODEL 的 key。
             print("  (source: 扫 HF 缓存完整快照 → 引擎 MODELS 表反查 key)")
-            let list = app.installedModels()
+            let list = app.installedModelNames()
             let configured = app.cfg.mfluxible.model
             for m in list {
                 print("  [\(m == configured ? "cfg " : "list")] \(m)")
@@ -5283,13 +5720,34 @@ func runCLI(_ argv: [String]) -> Bool {
         } else if activeEngine == .mlx {
             // MLX 的清单来自 `mlx-serve list`，拿 Splash 的 App/HF 目录去比对毫无意义
             // （那样每一条都会被标成 cfg）。这里改成区分"库里的"和"配置里手填的"。
-            print("  (source: `mlx-serve list`，失败时退回扫模型目录)")
+            // **按分区分两段列出**，与 modelItems 的分组渲染同源（同一份 ModelEntry 清单），
+            // 便于验证 TYPE=image 的包确实归入 Image 段而非被过滤掉。
+            print("  (source: `mlx-serve list` 的 TYPE 列；无 TYPE 的老输出退回包 marker 判定，")
+            print("           `list` 完全失败才退回扫模型目录)")
             let configured = app.cfg.mlx.model
-            for m in app.installedModels() {
-                print("  [\(m == configured ? "cfg " : "list")] \(m)")
+            let entries = app.installedModels()
+            func dumpGroup(_ title: String, _ kind: ModelKind) {
+                let group = entries.filter { $0.kind == kind }
+                print("  \(title):")
+                if group.isEmpty { print("    (none)") }
+                for e in group {
+                    print("    [\(e.name == configured ? "cfg " : "list")] \(e.name)")
+                }
+            }
+            dumpGroup("Chat models ", .chat)
+            dumpGroup("Image models", .image)
+            // 引擎报告但两个 LLM 引擎都服务不了的类型（embedding/vision/audio/text）：
+            // 显式列出来，让 --models 成为完整的诊断视图（菜单里它们是丢掉的）。
+            let other = entries.filter { $0.kind == .other }
+            if !other.isEmpty {
+                print("  Skipped (not chat/image):")
+                for e in other { print("    [list] \(e.name)") }
+            }
+            if !entries.contains(where: { $0.name == configured }), !configured.isEmpty {
+                print("  [cfg ] \(configured)  (custom/未下载)")
             }
         } else {
-            for m in app.installedModels() {
+            for m in app.installedModelNames() {
                 let mark = hosted.contains(m) ? "App" : (hf.contains(m) ? "HF " : "cfg")
                 print("  [\(mark)] \(m)")
             }
@@ -5351,11 +5809,13 @@ func runCLI(_ argv: [String]) -> Bool {
                 print("  \(Service.flagAvailable(p.flag) ? "✅" : "❌") \(p.flag)")
             }
         }
-        // 模型包自带部件（第二道门）：和菜单置灰同一套探测
+        // 模型包自带部件 / 分区（第二道门）：和菜单置灰、serveArguments 拼装同一套探测
         if activeEngine == .mlx {
             let path = cfg.mlx.resolvedModelPath
             let caps = modelCaps(path)
             print("model:   \(path.isEmpty ? "(none / on-demand)" : path)")
+            // 分区决定 chat / 图像两组参数各自是否可拼，是本次门控的总开关，必须显式报告
+            print("  \(caps.isImage ? "🖼" : "💬") partition: \(caps.isImage ? "image (media DiT) — chat-only flags are NOT passed" : "chat/completion — image-only flags are NOT passed")")
             print("  \(caps.mtp ? "✅" : "❌") MTP head (mtp/ sidecar or *.mtp.* tensors)")
             print("  \(caps.vision ? "✅" : "❌") vision tower")
         }
