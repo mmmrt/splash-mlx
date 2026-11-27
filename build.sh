@@ -33,7 +33,7 @@ descendants() {           # 递归收集某 pid 的全部后代，输出按"子�
 }
 
 stop_managed_engine() {
-  local pidf="$HOME/Library/Application Support/SplashMLX/splash-mlx.pid"
+  local pidf="$1"
   [ -f "$pidf" ] || return 0
   local pid
   # set -e + pipefail 下命令替换失败会中断整个构建，这里显式兜底
@@ -42,7 +42,7 @@ stop_managed_engine() {
 
   local tree
   tree="$(descendants "$pid" | tr '\n' ' ')"
-  echo "[0/7] stop the managed engine (pid $pid${tree:+, children $tree}) so it does not survive as an orphan"
+  echo "[0/7] stop the managed engine $(basename "$pidf") (pid $pid${tree:+, children $tree}) so it does not survive as an orphan"
 
   # 先子后父：父进程被杀后就没机会带走子进程，子进程会变孤儿
   local p
@@ -54,7 +54,18 @@ stop_managed_engine() {
   done
   /bin/rm -f "$pidf"
 }
-stop_managed_engine
+
+# 双引擎并行后 Chat 与 Image 各记一个 pidfile，**两个都得清** ——
+# 只清一个的话，另一个引擎会被 launchd 收养、继续抱着几十 GB 内存和端口不放。
+# 第三个是单页签时代的老文件名：App 启动时才会把它迁移成新的两个，
+# 而构建脚本可能在一个从未跑过新 App 的机器上执行（或迁移被跳过），
+# 所以这里也一并兜住，否则那个进程就成了谁都停不掉的孤儿。
+APP_SUPPORT="$HOME/Library/Application Support/SplashMLX"
+for pidfile in "$APP_SUPPORT/splash-mlx-chat.pid" \
+               "$APP_SUPPORT/splash-mlx-image.pid" \
+               "$APP_SUPPORT/splash-mlx.pid"; do
+  stop_managed_engine "$pidfile"
+done
 
 if pgrep -f "$APP_DIR/Contents/MacOS/" >/dev/null 2>&1; then
   echo "[0/7] quit the running instance (otherwise the old bundle ends up in the Trash)"
