@@ -1338,7 +1338,8 @@ private func mlxPackageDir(_ name: String) -> URL {
 /// badge 就是这个「一眼可辨」：
 ///   有量化 + 有位宽    → "MLX 4-bit" / "MLX 8-bit"（位宽为整数不带小数，浮点按 %.1f）
 ///   有 quantization 无位宽键 → "MLX quantized"
-///   确证无根 config.json → "upstream BF16"（上游 diffusers 原始包，引擎能加载但未量化）
+///   无根 config.json **且有 model_index.json** → "upstream BF16"（上游 diffusers 原始包，
+///                                              引擎能加载但未量化）
 ///   其它一切情形        → ""（不加 badge）
 ///
 /// 位宽键有两种写法，必须都认：自家 iQ/8bit 包用 `bits`，而官方
@@ -1347,9 +1348,13 @@ private func mlxPackageDir(_ name: String) -> URL {
 ///
 /// **fail-open 纪律**（与 `ModelCaps.isImage` / `flagAvailable` 一致）：探测失败一律返回空串。
 /// "upstream BF16" 是个带贬义的判断（= 没量化、吃双倍内存），误标比不标更糟，
-/// 所以只有**确证包目录存在且根目录没有 config.json** 时才判它；
-/// 目录读不到 / GGUF 单文件 / JSON 解析失败 / 有 config.json 但无 quantization，
-/// 全部返回空串（宁可不标）。
+/// 所以判它需要**两个条件同时成立**：包目录存在、根目录没有 config.json，
+/// **且**根目录确有 `model_index.json`（diffusers 管线的标志文件，正向证据）。
+/// 「没有 config.json」只是必要条件而非充分条件 —— Splash 专属布局
+/// （`incoai/*-Splash`：layout.json / manifest.json / target/ / draft/）、GGUF 单文件、
+/// 以及任何未知布局同样没有根 config.json，它们**不是** diffusers 上游包，
+/// 绝不能被扣上这个帽子。没有正向证据就返回空串。
+/// 同理：目录读不到 / JSON 解析失败 / 有 config.json 但无 quantization，全部不标。
 private func packBadge(_ dir: URL) -> String {
     let path = dir.path
     if path.isEmpty { return "" }
@@ -1365,11 +1370,18 @@ private func packBadge(_ dir: URL) -> String {
     }
 
     let cfgURL = dir.appendingPathComponent("config.json")
-    // 第二道：目录在、根 config.json 确实不在 → 上游原始包（diffusers 布局，
-    // 如 Qwen/Qwen-Image-2.1 只有 model_index.json + transformer/config.json）。
+    // 第二道：根 config.json 不在。但「不在」**不足以**判 upstream BF16 —— 还需要
+    // 正向证据 model_index.json（diffusers 管线的标志文件，含 `_class_name`）。
+    // 复用 isDiffusionPipelinePackage 而不是自己再 fileExists 一次：本文件对
+    // 「是不是 diffusers 包」只有一份真相（isImageModelPackage 也走它），
+    // 另造第二份判定迟早会与它分叉。它比裸 fileExists 更严（还要求 JSON 可解析、
+    // _class_name 非空），解析失败即 fail-open 不标，与本函数的纪律一致。
+    // 反例：incoai/*-Splash（layout.json / manifest.json / target/ / draft/）同样没有
+    // 根 config.json，但它不是 diffusers 上游包 —— 没有 model_index.json，必须不标。
     if !fm.fileExists(atPath: cfgURL.path) {
-        packBadgeCache[path] = "upstream BF16"
-        return "upstream BF16"
+        let badge = isDiffusionPipelinePackage(at: dir) ? "upstream BF16" : ""
+        packBadgeCache[path] = badge
+        return badge
     }
 
     // 第三道：config.json 在但读不出/解析不了 → 不标（不能因为一次 IO 失败就扣帽子）。
