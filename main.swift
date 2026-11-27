@@ -3203,6 +3203,51 @@ enum Service {
     /// 探测是否成功（用于区分"引擎确实不支持"和"根本问不到引擎"）
     static var flagsProbed: Bool { !serveFlags().isEmpty }
 
+    /// 启动前的跨 slot 内存预检（见 MemoryPreflight）。
+    ///
+    /// **必须在后台队列调用**：`estimatePeakGiB` 要遍历模型目录（几十上百 GB 的包，
+    /// 上千次 stat），主线程调会卡死菜单栏。`Service.start` 的调用方（App 的启停路径
+    /// 与 CLI）都已在后台/一次性进程里，满足这个前提。
+    ///
+    /// 返回 `(proceed, logLine)`：proceed 是用户是否同意继续（CLI 恒 true）；
+    /// logLine 是待写入引擎日志的预检结论 —— **由调用方在日志截断之后落盘**，
+    /// 否则会被 withSlotContext 里的 createFile 抹掉。
+    ///
+    /// CLI 下不弹窗（没有 UI），只产出 logLine；GUI 下由 MemoryPreflight 派发回主线程。
+    static func runMemoryPrecheck(cfg: Config, s: EngineSlot, peerSlot: EngineSlot)
+        -> (proceed: Bool, logLine: String?) {
+        guard let avail = MemoryPreflight.availableBytes() else {
+            return (true, nil)   // 读不到可用内存就不打扰用户、也不误记
+        }
+        let availGiB = avail / 1_073_741_824.0
+        let est = MemoryPreflight.estimatePeakGiB(s, cfg)
+        let headroom = availGiB - est
+        // 结论用统一格式记录，verdict 因 CLI/GUI 而异：
+        //   CLI 没有 NSApp 事件循环，runModal 无处可弹 —— 只判不弹、恒放行；
+        //   GUI 交给 decideProceed，它会在余量不足时弹 NSAlert 并返回用户的选择。
+        let verdict: String
+        let proceed: Bool
+        switch MemoryPreflight.decide(availableGiB: availGiB, estimatedGiB: est) {
+        case .ok:
+            proceed = true
+            verdict = "ok"
+        case .warn:
+            if cliMode {
+                proceed = true
+                verdict = "LOW (would warn in GUI)"
+            } else {
+                proceed = MemoryPreflight.decideProceed(
+                    cfg: cfg, slot: s, peerName: peerSlot.tab.displayName,
+                    availableGiB: availGiB, estimatedGiB: est, headroomGiB: headroom)
+                verdict = proceed ? "LOW — user chose to proceed" : "LOW — user cancelled"
+            }
+        }
+        let line = String(format:
+            "[Splash-MLX] memory precheck (%@): available %.1f GB - %@ estimated %.1f GB = %.1f GB headroom -> %@",
+            s.tab.displayName, availGiB, s.engine.displayName, est, headroom, verdict)
+        return (proceed, line)
+    }
+
     /// 启动指定 slot 的引擎进程。
     ///
     /// 整段跑在 `withSlotContext` 里：函数体内所有引擎相关的读取
@@ -3211,7 +3256,49 @@ enum Service {
     /// 这一百多行拼装逻辑就无需逐行改成参数传递，也不会出现「按 A 引擎探 flag、
     /// 给 B 引擎拼参数」的错配。
     static func start(cfg: Config, _ s: EngineSlot) -> String {
-        withSlotContext(s, cfg) {
+        // ── 跨 slot 内存协调（批次3 T7）——必须在 withSlotContext **之外**做
+        //
+        // 两个理由：
+        // 1) 预检可能**阻塞几十秒**等用户点弹窗。若放在 withSlotContext 里，
+        //    那段时间全局上下文一直停在"已切换"状态，而主线程的 rebuildMenu/withTab
+        //    也在读写同一批全局量 —— 菜单可能渲染出另一侧的引擎，甚至互相覆盖。
+        //    批次1 写在 withSlotContext 上的线程纪律正是为此。
+        // 2) 这里用到的东西都不依赖全局量：managed/status/estimatePeakGiB/availableBytes
+        //    全部是纯 slot 实现，所以放在窗口外语义完全一致。
+        //
+        // 「另一个 slot 是否已被占用」是预检与 os-reserve 注入共同的判据：单引擎运行时
+        // 既不弹警告、也不注入（引擎默认 1/8 RAM 封顶够用，多留反而白占 KV 预算）。
+        // 用 `managed || status.up` 而非只看 managed：手工在终端起的引擎同样挤内存，
+        // 漏掉会低估压力。
+        let peerTab = (s.tab == .chat) ? Tab.image : Tab.chat
+        let peerSlot = slot(cfg, peerTab)
+        let peerOccupied = managed(peerSlot) || status(peerSlot).up
+        // 预检只警告不**自动**阻止 —— 决定权交给用户。但既然弹窗给了"取消"按钮，
+        // 就必须真的尊重它：否则那个按钮是摆设，用户点了取消却照样起进程，比不弹更糟。
+        //
+        // 预检产出的日志行**不在这里写**：下面 withSlotContext 一进来就会 createFile
+        // 把引擎日志截断（新进程 = 新日志），先写会被抹掉。所以先把文案攒下来，
+        // 等截断之后再落盘。
+        let precheckLog: String?
+        let proceed: Bool
+        if peerOccupied {
+            let r = runMemoryPrecheck(cfg: cfg, s: s, peerSlot: peerSlot)
+            proceed = r.proceed
+            precheckLog = r.logLine
+        } else {
+            proceed = true
+            precheckLog = nil
+        }
+        if !proceed {
+            return "start cancelled: memory headroom below "
+                + String(format: "%.0f GB", MemoryPreflight.kThresholdGiB)
+                + " (user declined the warning dialog)"
+        }
+
+        // 下面整段仍在 withSlotContext 里：engineBin / activeEngine / engineLogErrPath /
+        // cfg.serveArguments 都走全局量，切到目标 slot 才不会「按 A 引擎探 flag、
+        // 给 B 引擎拼参数」。显式 return 把闭包结果带出去。
+        return withSlotContext(s, cfg) {
         if managed(s) { return "already running (pid \(recordedPID(s)!))" }
         // 端口已被别人占着时拒绝启动：否则会 spawn 出第二个进程、绑定失败，
         // pid 文件却被新 pid 覆盖，造成"显示托管中、实际服务是死的"的错乱状态。
@@ -3227,6 +3314,10 @@ enum Service {
             withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: engineLogOutPath, contents: nil)
         FileManager.default.createFile(atPath: engineLogErrPath, contents: nil)
+        // 预检结论在日志**截断之后**落盘：它在 withSlotContext 外面就算好了（预检会
+        // 阻塞等用户点弹窗，不能放在切换全局上下文的窗口里），但日志刚被上面两行清空，
+        // 所以在这里补写，否则结论会被抹掉、用户无从知道刚才弹没弹过窗。
+        if let line = precheckLog { appendEngineLog(line) }
 
         // 加固点四：启动前先确认引擎真的可执行，给出人话报错，
         // 而不是让 posix_spawn 失败后抛一句看不懂的 errno。
@@ -3288,7 +3379,23 @@ enum Service {
             // 这里保持不干预。
         }
 
-        let argv = [engineBin] + cfg.serveArguments
+        // ── --os-reserve-gib 自动注入（方案B：argv 层，不动 serveArguments）
+        // 判据 peerOccupied 已在函数开头（withSlotContext 之外）算好。
+        // serveArguments 已处理「用户显式设过值」的情况，这里只在用户没设、
+        // 且双引擎并行时补 20 GiB，把内存留给 macOS，避免统一内存被引擎吃干后
+        // 系统整体开始 swap。用户显式设过的值完全尊重、绝不覆盖。
+        let injected = MemoryPreflight.osReserveArgs(
+            engine: activeEngine,
+            userSetReserveGiB: cfg.mlx.osReserveGib,
+            flagAvailable: flagAvailable("--os-reserve-gib"),
+            peerOccupied: peerOccupied)
+        if !injected.isEmpty {
+            // 显式留痕：serveArguments 是 --status / About / --engine-flags 显示的来源，
+            // 而注入发生在这一层，两者会不一致。日志里说清，避免用户以为没生效。
+            appendEngineLog("[Splash-MLX] dual-engine: injected \(injected.joined(separator: " ")) "
+                + "(not part of serveArguments; the args shown by --status omit it)")
+        }
+        let argv = [engineBin] + cfg.serveArguments + injected
         guard let pid = spawnDetached(argv, env: env) else {
             return "start failed: posix_spawn returned \(errno)"
         }
@@ -3630,6 +3737,313 @@ enum Service {
 
     /// 探测当前激活页签（便捷重载，语义与单引擎时代一致）
     static func status() -> Status { status(activeSlot) }
+}
+
+// MARK: - 内存预检与 --os-reserve-gib 注入（批次3 T7）
+
+/// 双引擎并行下的内存余量预检，以及 mlx 侧 `--os-reserve-gib` 的自动注入。
+///
+/// 两件事都源于同一个物理约束：Mac 的 GPU 与 CPU 共享统一内存，两个引擎同时
+/// 跑就会互相挤占，一旦超配系统开始 swap，推理速度会从 tok/s 掉到近乎停摆。
+/// 引擎自身的内存预检只看**它自己**这一侧，看不见另一个引擎 —— 所以必须在
+/// App 层做跨 slot 的协调。
+///
+/// 设计原则（与 dual-engine-DESIGN.md §5.2 一致）：
+/// **只警告，绝不阻止启动**。所有峰值数字都是估算，估错了顶多多弹一次窗；
+/// 若拿它当硬门槛，估算偏差就会变成"用户想启动却被拦住"的严重故障。
+enum MemoryPreflight {
+
+    /// 余量阈值（GiB）。低于它就弹警告。用户已定值。
+    static let kThresholdGiB: Double = 15
+
+    /// 双引擎并行时给 mlx 自动注入的 OS 保留量（GiB）。
+    static let kAutoOsReserveGiB: String = "20"
+
+    // MARK: 可用内存
+
+    /// 当前系统可用内存（字节）。
+    ///
+    /// **口径 = free + speculative**，取自 macOS 原生的
+    /// `host_statistics64(HOST_VM_INFO64)`。
+    ///
+    /// 为什么不用 free + inactive：inactive 里含大量不可立即回收的脏页与匿名页。
+    /// 实测本机（128 GB 物理内存、两引擎都停）free+inactive ≈ 97 GB，而
+    /// free+speculative 只有 ≈51 GB —— 前者明显高估，会导致「该警告时不警告」，
+    /// 恰好是本功能要防的失效方向。speculative 是预读文件缓存，可立即回收。
+    /// 实测验证过它跟随真实占用变化：分配并 touch 4 GB 后重测，下降 3.89 GB。
+    ///
+    /// 也不用 `os_proc_available_memory()`：该 API 在 SDK 里标注
+    /// `API_UNAVAILABLE(macos) API_AVAILABLE(ios(13.0), tvos(13.0), watchos(6.0))`，
+    /// Swift 直接编译失败；用 dlsym 绕过虽能取到符号，但**返回 0 字节**（macOS 上是
+    /// 空实现）。若硬用，「可用内存」恒为 0 → 阈值判断永远成立 → 每次启动第二个
+    /// 引擎都弹警告，且不会崩溃、极难被发现。
+    ///
+    /// 返回 nil 表示读不到（host_statistics64 失败）—— 调用方应当跳过预检，
+    /// 而不是按 0 处理（按 0 会变成永远弹警告）。
+    static func availableBytes() -> Double? {
+        let host = mach_host_self()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        var stats = vm_statistics64_data_t()
+        let kr = withUnsafeMutablePointer(to: &stats) { ptr -> kern_return_t in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return nil }
+        var pageSize: vm_size_t = 0
+        host_page_size(host, &pageSize)
+        guard pageSize > 0 else { return nil }
+        let page = Double(pageSize)
+        return (Double(stats.free_count) + Double(stats.speculative_count)) * page
+    }
+
+    // MARK: 峰值估算
+
+    /// 模型包在磁盘上的体积（字节）。遍历目录求和，结果按路径缓存。
+    ///
+    /// 为什么要缓存：模型包动辄几十上百 GB，遍历一次是上千次 stat；而预检在每次
+    /// 启动第二个引擎前都会跑。模型包内容基本不变，缓存一次即可。
+    /// 加锁是因为预检跑在后台队列上，可能与另一次启动并发。
+    private static let folderCacheLock = NSLock()
+    private static var folderCache: [String: Double] = [:]
+
+    static func folderBytes(_ path: String) -> Double {
+        guard !path.isEmpty else { return 0 }
+        folderCacheLock.lock()
+        if let hit = folderCache[path] { folderCacheLock.unlock(); return hit }
+        folderCacheLock.unlock()
+
+        var total: Double = 0
+        let fm = FileManager.default
+        if let en = fm.enumerator(atPath: path) {
+            while let rel = en.nextObject() as? String {
+                let full = (path as NSString).appendingPathComponent(rel)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
+                // 只累计普通文件（目录本身的元数据体积不计）
+                if let attrs = try? fm.attributesOfItem(atPath: full),
+                   let n = attrs[.size] as? NSNumber {
+                    total += n.doubleValue
+                }
+            }
+        }
+        folderCacheLock.lock()
+        folderCache[path] = total
+        folderCacheLock.unlock()
+        return total
+    }
+
+    /// 解析 ctx-size 配置值为 token 数。支持纯数字与 K/M 后缀
+    /// （1K=1024，与菜单档位 "32K"→32768 的口径一致，不是 1000）。
+    /// 空值 / 非法值返回 nil —— 调用方用保守默认。
+    static func ctxTokens(_ raw: String) -> Double? {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !v.isEmpty else { return nil }
+        for suffix in ["K", "M"] where v.hasSuffix(suffix) {
+            let digits = String(v.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+            guard let n = Double(digits), n > 0 else { return nil }
+            return n * (suffix == "K" ? 1024.0 : 1024.0 * 1024.0)
+        }
+        guard let n = Double(v), n > 0 else { return nil }
+        return n
+    }
+
+    /// ctx-size 未显式设置时用于估算的 token 数。
+    /// 取一个偏大的值：估高了只是多弹一次警告（可接受），估低了会漏掉真正危险的
+    /// 内存超配（不可接受）。256K 也是用户实机配置的取值量级。
+    static let kAssumedCtxTokens: Double = 256 * 1024
+
+    /// KV cache 估算系数：每 token 约 64 KB。
+    ///
+    /// 依据（主理人实测标定）：27B 混合注意力模型在 256K ctx 下总驻留 ≈52 GB，
+    /// 包体积 ≈33 GB，差值 ≈19 GB；256K × 64 KB = 16 GB，与实测同量级。
+    /// KV 的真实系数取决于层数/头维度/量化档位，模型之间差异很大 —— 但本功能是
+    /// warning-only，**取一个偏保守（宁可高估）的常数即可**，不值得为此加载模型实测。
+    static let kKVBytesPerToken: Double = 64 * 1024
+
+    /// mfluxible 峰值常量表（GiB），主理人实测峰值。
+    /// base 与 turbo 的权重规模不同：turbo 是蒸馏加速版，驻留更小。
+    static let kMfluxPeakGiB: Double = 34
+    static let kMfluxTurboPeakGiB: Double = 27
+
+    /// 模型 key 是否为 turbo 档（按名字判断，mfluxible 没有查询接口）
+    static func isTurboModel(_ key: String) -> Bool {
+        key.lowercased().contains("turbo")
+    }
+
+    /// **即将启动**的那个引擎的预估峰值驻留（GiB）。
+    ///
+    /// 关键简化：**只估这一个**。已经在跑的引擎不需要估 —— 它的实际占用已经反映在
+    /// `availableBytes()` 里了（可用内存就是扣掉它之后的余量）。少估一个引擎，
+    /// 误差直接减半，而且不会低估。
+    ///
+    /// **不读任何全局量**（activeEngine / activeModelDirOverride 都不读），只从传入的
+    /// slot 与 cfg 取值：预检会在「切换全局上下文」的窗口**之外**调用（它可能阻塞等
+    /// 用户点弹窗，期间主线程也在读写那些全局量），所以这里必须与全局量无关，
+    /// 否则会把另一个页签的模型目录算进来。
+    static func estimatePeakGiB(_ s: EngineSlot, _ cfg: Config) -> Double {
+        let giB = 1_073_741_824.0
+        if s.engine == .mfluxible {
+            return isTurboModel(cfg.mfluxible.model) ? kMfluxTurboPeakGiB : kMfluxPeakGiB
+        }
+        if s.engine == .mlx {
+            // 包体积 + KV 估算。路径按 slot 自己的 modelDirOverride 推，与
+            // MLXConfig.resolvedModelPath 同一规则（绝对路径优先，否则落到 mlx 模型库），
+            // 但不走那个属性 —— 它内部读全局 mlxModelsDir。
+            let dir: URL
+            if !s.modelDirOverride.isEmpty {
+                dir = URL(fileURLWithPath: s.modelDirOverride)
+            } else {
+                dir = homeURL().appendingPathComponent(".mlx-serve/models")
+            }
+            let model = cfg.mlx.model
+            let packPath: String
+            if model.isEmpty {
+                packPath = ""
+            } else if model.hasPrefix("/") {
+                packPath = model
+            } else {
+                let p = dir.appendingPathComponent(model).path
+                packPath = FileManager.default.fileExists(atPath: p) ? p : ""
+            }
+            let diskGiB = folderBytes(packPath) / giB
+            let ctx = ctxTokens(cfg.mlx.ctxSize) ?? kAssumedCtxTokens
+            let kvGiB = ctx * kKVBytesPerToken / giB
+            return diskGiB + kvGiB
+        }
+        // Splash 没有本地包体积可测（权重按需加载到 HF 缓存，路径不由本 App 决定），
+        // 用与 mlx 同口径的 KV 估算兜底。宁可高估：漏掉警告的代价远大于多弹一次窗。
+        // Splash 的上下文字段是 maxContext（默认 "auto" = 交给引擎决定）。
+        let ctx = ctxTokens(cfg.maxContext == "auto" ? "" : cfg.maxContext) ?? kAssumedCtxTokens
+        return ctx * kKVBytesPerToken / giB
+    }
+
+    // MARK: 纯判定（单测入口）
+
+    /// 预检结论。
+    enum Decision {
+        /// 余量充足（或读不到可用内存），不弹窗
+        case ok
+        /// 余量不足，弹警告但不阻止。携带用于文案的数字。
+        case warn(availableGiB: Double, estimatedGiB: Double, headroomGiB: Double)
+    }
+
+    /// 余量判定 —— **纯函数**，所有输入由调用方给，便于单测（不碰系统调用、不读配置）。
+    ///
+    /// `availableGiB` 传 nil 表示"读不到"，此时返回 .ok 而不是 .warn：
+    /// 拿不到数据就弹窗，等于用一个假数字吓用户，比不弹更糟。
+    static func decide(availableGiB: Double?, estimatedGiB: Double,
+                       thresholdGiB: Double = kThresholdGiB) -> Decision {
+        guard let avail = availableGiB else { return .ok }
+        let headroom = avail - estimatedGiB
+        return headroom < thresholdGiB
+            ? .warn(availableGiB: avail, estimatedGiB: estimatedGiB, headroomGiB: headroom)
+            : .ok
+    }
+
+    /// 决定是否给 mlx 注入 `--os-reserve-gib`，以及注入什么。
+    ///
+    /// **纯函数**，三个输入全部由调用方传入 —— 这样三分支可以脱离真实进程/真实
+    /// 配置直接单测（见验收：用户显式设值不注入 / 没设+对侧 running 注入 / 没设+
+    /// 对侧没 running 不注入）。
+    ///
+    /// 为什么注入点在这里（argv 层）而不是 `MLXConfig.serveArguments`：
+    /// 注入条件是「另一个 slot 是否在跑」，那是**跨 slot 的运行期状态**；
+    /// `MLXConfig` 是纯配置结构体，拿不到 Service 的运行状态，硬塞进去只能靠读全局量
+    /// 间接推断，既脆又破坏了它的值语义。放在 `Service.start` 拼 argv 的地方，
+    /// 另一个 slot 的真实状态就在手边，且 `serveArguments` 三处指纹得以**完全冻结**
+    /// （那是连续多轮的回归基准）。
+    static func osReserveArgs(engine: Engine,
+                              userSetReserveGiB: String,
+                              flagAvailable: Bool,
+                              peerOccupied: Bool) -> [String] {
+        // 只有 mlx 有这个旋钮；mfluxible/splash 传进去会让进程启动失败
+        guard engine == .mlx else { return [] }
+        // 用户显式设过值 → serveArguments 已经发过该 flag，这里绝不覆盖。
+        // 尊重用户配置优先于自动策略（用户可能刻意设 0 关掉保留）。
+        guard userSetReserveGiB.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        // 引擎不认识这个 flag 时注入 = 启动直接失败，宁可不注入退回引擎默认
+        // （引擎默认是 1/8 RAM、封顶 8 GB）。
+        guard flagAvailable else { return [] }
+        // 单引擎运行时不注入：引擎默认的 1/8 RAM 封顶已经够用，多留 20 GB 只会
+        // 白白压缩它自己的 KV/权重预算。
+        guard peerOccupied else { return [] }
+        return ["--os-reserve-gib", kAutoOsReserveGiB]
+    }
+
+    /// 警告文案。数字标"预估"，并给出用户可执行的下一步（而不是只说"内存不够"）。
+    static func warningText(slot: EngineSlot, engineName: String, modelName: String,
+                            availableGiB: Double, estimatedGiB: Double,
+                            headroomGiB: Double, peerName: String) -> String {
+        let fmt = { (v: Double) in String(format: "%.1f", v) }
+        return """
+        启动第二个引擎前请注意内存余量：
+
+        当前可用        \(fmt(availableGiB)) GB
+        \(engineName) 预估峰值  \(fmt(estimatedGiB)) GB（估算，非实测）
+        预计剩余        \(fmt(headroomGiB)) GB
+
+        已低于 \(Int(kThresholdGiB)) GB 的安全余量，同时跑 \(peerName) 与本引擎可能触发 swap，\
+        推理速度会显著下降。
+
+        模型：\(modelName)
+
+        这只是提醒、不是硬性拦截：选「仍然启动」即可照常启动。若想降低风险：
+        · 先停掉 \(peerName) 再启动本引擎
+        · 调小 Context（KV cache 与上下文长度成正比）
+        · 换用量化更激进的模型包
+        """
+    }
+
+    /// 预检编排：采样 → 判定 → 需要时回主线程弹窗。
+    ///
+    /// **必须在后台队列调用**（folderBytes 要遍历几十上百 GB 的模型目录，是慢 I/O），
+    /// 弹窗部分自行派发回主线程（NSAlert 不能在工作队列上 runModal）。
+    /// 返回 true 表示可以继续启动，false 表示用户选择了取消。
+    ///
+    /// `peerOccupied`：另一个 slot 是否已在运行**或即将运行**。单引擎启动时为 false，
+    /// 预检整个跳过（不弹窗、也不注入 os-reserve-gib）。
+    /// GUI 下的预检决策：余量够就直接放行，不够就弹 NSAlert 让用户选「仍然启动 / 取消」。
+    ///
+    /// 所有数值（availableGiB / estimatedGiB / headroomGiB）由调用方算好传入 ——
+    /// 本函数只负责"判定 + 弹窗"，**不写日志**：日志行由 Service.start 在引擎日志
+    /// 截断之后统一落盘，否则会被抹掉（见 Service.runMemoryPrecheck）。
+    ///
+    /// 返回 true = 继续启动，false = 用户取消。
+    static func decideProceed(cfg: Config, slot: EngineSlot, peerName: String,
+                              availableGiB: Double, estimatedGiB: Double,
+                              headroomGiB: Double) -> Bool {
+        switch decide(availableGiB: availableGiB, estimatedGiB: estimatedGiB) {
+        case .ok:
+            return true
+        case .warn:
+            // 主线程调用会死锁：下面要等主线程弹窗，而信号量把调用方阻塞住了。
+            // 直接放行（不弹窗）—— 宁可少一次警告，也不能把 App 卡死。
+            if Thread.isMainThread { return true }
+            let text = warningText(slot: slot, engineName: slot.engine.displayName,
+                                   modelName: slot.model(in: cfg),
+                                   availableGiB: availableGiB, estimatedGiB: estimatedGiB,
+                                   headroomGiB: headroomGiB, peerName: peerName)
+            // NSAlert 必须在主线程；用信号量等用户选择，期间占住的是启动那一个
+            // 后台队列，不影响菜单栏轮询（那在主线程且只读缓存）。
+            var proceed = true
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                let a = NSAlert()
+                a.messageText = "内存余量偏低（预估）"
+                a.informativeText = text
+                a.alertStyle = .warning
+                a.addButton(withTitle: "仍然启动")
+                a.addButton(withTitle: "取消")
+                NSApp.activate(ignoringOtherApps: true)
+                proceed = (a.runModal() == .alertFirstButtonReturn)
+                sem.signal()
+            }
+            sem.wait()
+            return proceed
+        }
+    }
 }
 
 // MARK: - 菜单状态机（纯函数，可单独验证）
@@ -6489,7 +6903,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let model = withTab(tab) { currentModel }
             let pid = Service.recordedPID(s).map(String.init) ?? "none"
             let ver = Service.runningVersion(s) ?? Service.installedVersion(s) ?? "—"
-            return "\(tab.displayName): \(s.engine.displayName) \(ver) · \(model) · pid \(pid) · :\(s.port)"
+            var line = "\(tab.displayName): \(s.engine.displayName) \(ver) · \(model) · pid \(pid) · :\(s.port)"
+            // mlx 侧补一句 os-reserve-gib 的实际生效情况：注入在 argv 层，
+            // 不体现在任何配置展示里，About 是用户排查"为什么内存被多留了 20G"的
+            // 第一入口，所以在这里说清。
+            if s.engine == .mlx,
+               let note = osReserveNote(cfg: cfg, tab: tab, engine: s.engine) {
+                line += "\n    " + note.replacingOccurrences(of: "note:      ", with: "")
+            }
+            return line
         }.joined(separator: "\n")
         let alert = NSAlert()
         alert.messageText = "Splash-MLX \(appVer)"
@@ -6644,6 +7066,41 @@ private func cliTabSelector(_ argv: [String]) -> Tab? {
     return nil
 }
 
+/// `--os-reserve-gib` 的标注行（方案B 的必要缓解）。
+///
+/// 注入发生在 `Service.start` 拼 argv 的那一层，**不在 `serveArguments` 里**
+/// （为了保住三处冻结指纹）。于是 `--status` / About / `--engine-flags` 显示的
+/// args 与实际 spawn 的 argv 会不一致 —— 必须显式说清，否则用户看不到这个 flag
+/// 就会误以为没生效、或以为配置丢了。
+///
+/// 返回 nil 表示无需标注（非 mlx 引擎，或该引擎根本不会有注入）。
+/// `peerOccupied` 由调用方给：CLI 里就是"另一个 slot 是否在跑/将跑"。
+private func osReserveNote(cfg: Config, engine: Engine, peerOccupied: Bool) -> String? {
+    guard engine == .mlx else { return nil }
+    let user = cfg.mlx.osReserveGib.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !user.isEmpty {
+        // 用户显式设过：serveArguments 已含该 flag，上面 args 里就能看到，无需补注
+        return nil
+    }
+    if peerOccupied && Service.flagAvailable("--os-reserve-gib") {
+        return "note:      双引擎并行，运行时注入 --os-reserve-gib "
+             + MemoryPreflight.kAutoOsReserveGiB + "（不在上面 serveArguments 中）"
+    }
+    // 单引擎：不注入，引擎用自身默认（1/8 RAM、封顶 8 GB）。说明一下免得用户以为漏了。
+    return "note:      单引擎运行，未注入 --os-reserve-gib（引擎默认 1/8 RAM、封顶 8 GB）"
+}
+
+/// 便捷重载：按**指定 slot 的对侧**实际占用推断。
+///
+/// 对侧必须由传入的 tab 决定，**不能读 cfg.activeTab**：CLI `--status` 会为两个 slot
+/// 各调一次 printSlotStatus，而 activeTab 只指向其中一侧 —— 用它会算错对侧
+/// （打印 Image 块时可能把 Image 自己当成对侧），标注就变成假的。
+private func osReserveNote(cfg: Config, tab: Tab, engine: Engine) -> String? {
+    let peerSlot = slot(cfg, tab == .chat ? .image : .chat)
+    let occupied = Service.managed(peerSlot) || Service.status(peerSlot).up
+    return osReserveNote(cfg: cfg, engine: engine, peerOccupied: occupied)
+}
+
 /// 打印一个 slot 的完整状态块。CLI `--status` 要同时报两侧，所以这段逻辑
 /// 必须是 per-slot 的、且不依赖全局量 —— 所有探测都显式传入 `s`。
 private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
@@ -6663,6 +7120,9 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
     // 函数体 `switch engine` 读的是全局镜像，切过去才能拿到正确那一侧的 argv
     let args = Service.withSlotContext(s, cfg) { cfg.serveArguments }
     print("args:      \(args.joined(separator: " "))")
+    // 方案B 的代价必须显式缓解：os-reserve-gib 在 argv 层注入，不在 serveArguments 里，
+    // 所以上面这行 args 看不到它。补一行标注，否则用户会误以为没生效。
+    if let note = osReserveNote(cfg: cfg, tab: s.tab, engine: s.engine) { print("           \(note)") }
     let state = Service.paused(s) ? "paused"
               : (st.up ? (Service.managed(s) ? "running (managed)" : "running (external)") : "stopped")
     print("state:     \(state)")
@@ -7005,6 +7465,10 @@ func runCLI(_ argv: [String]) -> Bool {
             print("  \(caps.vision ? "✅" : "❌") vision tower")
         }
         print("args:    \(cfg.serveArguments.joined(separator: " "))")
+        // 同 --status：os-reserve-gib 在 argv 层注入、不在 serveArguments 里，必须标注
+        if let note = osReserveNote(cfg: cfg, tab: selectedTab, engine: activeEngine) {
+            print("         \(note)")
+        }
     case "--version-of":
         // 调试验证用：把一条可执行文件路径喂给版本解析逻辑
         guard argv.count >= 3 else { print("usage: --version-of <path>"); return true }
