@@ -3672,19 +3672,134 @@ struct MenuPolicy {
 
 // MARK: - App 委托
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+/// 单个页签的运行期状态。
+///
+/// 双引擎并行后，「探测结果」与「App 自己的过渡态」都必须**按页签各存一份**：
+/// Chat 正在加载模型时 Image 可能已经在跑，共用一个 `starting` 会让 Image 的
+/// 启停按钮跟着一起置灰（用户看到的就是"明明停着的引擎点不动"）。
+///
+/// 只在主线程读写（与原来的 starting/stopping 同一纪律），后台探测的结果
+/// 统一在 `refresh()` 里派发回主线程后才写入。
+struct TabState {
+    /// 最近一次探测结果
+    var status = Status()
+    /// 刚刚下发过启动命令的短暂过渡态
+    var starting = false
+    /// 后台优雅停机中（SIGTERM 已发，等引擎落盘退出）。
+    /// 停机窗口内该页签显示"正在停止…"并置灰启停，避免重复下发打断落盘。
+    var stopping = false
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
 
     var statusItem: NSStatusItem!
     var cfg = Config.load()
-    var st = Status()
+    /// 两个页签各自的运行期状态。**双引擎并行的核心状态容器** ——
+    /// 菜单可用性、状态行、KPI 全部从这里按页签取，不再读单份全局状态。
+    var tabState: [Tab: TabState] = [.chat: TabState(), .image: TabState()]
     /// 模型清单缓存（见 installedModels）。缓存**带分区的条目**：mlx 的图像/文本分组
     /// 只能来自同一次 `mlx-serve list`，若只缓存名字就得再跑一次进程（或丢掉分组信息）。
-    private var modelListCache: (at: Date, list: [ModelEntry])?
+    /// **按引擎分键**：双页签下一次 `buildMenu()` 要构建 Chat 与 Image 两份清单，
+    /// 单份缓存会被来回冲掉、每次重建都重 spawn 探测进程。
+    private var modelListCache: [Engine: (at: Date, list: [ModelEntry])] = [:]
     var timer: Timer?
-    var starting = false
-    /// 后台优雅停机中（与 starting 同一套过渡态纪律，只在主线程读写）。
-    /// 停机窗口内菜单显示"正在停止…"并置灰启停，避免重复下发打断落盘。
-    var stopping = false
+
+    // MARK: 按页签取状态
+
+    /// 指定页签的状态（缺失时退回空 Status，绝不强解包）
+    func status(of tab: Tab) -> Status { tabState[tab]?.status ?? Status() }
+    func isStarting(_ tab: Tab) -> Bool { tabState[tab]?.starting ?? false }
+    func isStopping(_ tab: Tab) -> Bool { tabState[tab]?.stopping ?? false }
+
+    /// 当前激活页签的状态。菜单栏标题与图标只看这一侧（设计文档 §3.3：
+    /// 两侧都显示会太长），菜单内的状态区则两侧都显示。
+    ///
+    /// 读**全局 `activeTab`** 而不是 `cfg.activeTab`：菜单构建时要临时把上下文
+    /// 切到某一侧（见 `withTab`），这三个别名跟着切，于是 `stateLabel` /
+    /// `speedLineText` / `ttftLineText` / `stateDotColor` / `menuBarIcon`
+    /// 这些既有函数一行都不用改就能按页签取状态。
+    var st: Status { status(of: activeTab) }
+    /// 兼容既有语义的便捷访问：激活页签是否处于启动/停机过渡态
+    var starting: Bool { isStarting(activeTab) }
+    var stopping: Bool { isStopping(activeTab) }
+    /// 任一页签处于停机过渡态。退出确认用它判断"SIGTERM 是否已发出"：
+    /// 只要有任意一侧在落盘，就直接 terminate 而不必再等一轮。
+    var anyStopping: Bool { Tab.allCases.contains { isStopping($0) } }
+
+    /// 指定页签的 slot（配置可能已被菜单改动，所以每次现算）
+    func slotFor(_ tab: Tab) -> EngineSlot { slot(cfg, tab) }
+
+    /// 指定页签的可用性快照 + 策略。**每页签各算一份**，这是"Chat 停着不影响
+    /// Image 启停"的落点：原来全菜单共用一份 Snapshot，两个页签会互相牵连。
+    func snapshot(for tab: Tab) -> Snapshot {
+        let s = slotFor(tab)
+        return Snapshot(served: status(of: tab).up,
+                        owned: Service.managed(s),
+                        paused: Service.paused(s),
+                        starting: isStarting(tab),
+                        stopping: isStopping(tab))
+    }
+
+    func policy(for tab: Tab) -> MenuPolicy { MenuPolicy(s: snapshot(for: tab)) }
+
+    /// 在**指定页签的上下文**里构建一段菜单，返回后恢复全局量。
+    ///
+    /// 为什么可以安全地切全局量（批次 1 的 `withSlotContext` 却警告过线程纪律）：
+    /// 菜单构建**只在主线程、同步**发生，而 `tick()` 同样只在主线程跑 —— 两者不可能
+    /// 交错；后台线程只做 `Service.status(_:)`，那已是纯 slot 实现、不读全局量。
+    /// 所以这里的切换窗口内没有任何并发读者。
+    ///
+    /// 收益是决定性的：`modelItems()` / `currentModel` / 三套 `*SettingsItems()` /
+    /// `engineModelsDir` / `engineLogErrPath` / `baseURL` 全部读全局量，
+    /// 切上下文就能让它们逐个页签给出正确结果，无需把这些函数全部参数化重写。
+    private func withTab<T>(_ tab: Tab, _ body: () -> T) -> T {
+        let savedTab = activeTab
+        let savedEngine = activeEngine
+        let savedPort = activePort
+        let savedDir = activeModelDirOverride
+        let savedMirror = cfg.engine
+        applyTab(cfg, tab)
+        defer {
+            activeTab = savedTab
+            activeEngine = savedEngine
+            activePort = savedPort
+            activeModelDirOverride = savedDir
+            cfg.syncLegacyEngine(savedMirror)
+        }
+        return body()
+    }
+
+    /// 过渡态写入。**必须按页签写**：Chat 在加载模型时把全局 starting 置真，
+    /// 会让 Image 的启停按钮一起置灰 —— 那正是单份状态在双引擎下的错法。
+    func setStarting(_ tab: Tab, _ v: Bool) { tabState[tab]?.starting = v }
+    func setStopping(_ tab: Tab, _ v: Bool) { tabState[tab]?.stopping = v }
+
+    /// 从菜单项取它归属的页签。
+    ///
+    /// **为什么不用 `sender.parent` 往上找**：`NSMenuItem.parent` 只在菜单真正挂到
+    /// 状态栏并展开时才有值，离线构建的菜单（`--dump-menu` 走的就是这条路）里恒为 nil；
+    /// 而 Swift 的 `NSMenu` 又没暴露 `supermenu`，从嵌套两层的 Settings 项也爬不上去。
+    /// 所以启停类动作改用**成对 selector**（`startChatService` / `startImageService`），
+    /// 页签在编译期就确定，运行时零猜测。
+    ///
+    /// 这个入口留给没有 sender 的路径（快捷键、`validateMenuItem` 兜底）：
+    /// 此时激活页签是唯一合理的解释。
+    func tabOf(_ sender: Any?) -> Tab {
+        if let raw = (sender as? NSMenuItem)?.representedObject as? String,
+           let t = Tab(rawValue: raw) { return t }
+        return cfg.activeTab
+    }
+
+    /// 某个 Settings 参数属于哪个页签。
+    ///
+    /// 判据是**tag 区间**，而且是现成的：`pickValue` 本来就按 tag 精确分发到
+    /// `cfg.mfluxible.*` 或 `cfg.mlx.*`/splash 平铺字段，所以 tag 已经唯一决定了归属，
+    /// 不需要再往菜单项上盖一层页签标记（那会与 model 项复用 `representedObject` 冲突）。
+    /// mfluxible 专属 tag 恰好是连续的 105…112（kTagMfluxModel…kTagMfluxWiredLimit）；
+    /// 113/114/115 虽名字带 Mlx，却是 **mlx 引擎**的图像分区参数，属 Chat 页签。
+    func tabForTag(_ tag: Int) -> Tab {
+        (kTagMfluxModel...kTagMfluxWiredLimit).contains(tag) ? .image : .chat
+    }
 
     // MARK: 生命周期
 
@@ -3701,15 +3816,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         rebuildMenu()
         refresh()
 
-        if cfg.autoStartOnLaunch && !Service.managed && !Service.status().up {
-            starting = true
+        // 自动启动只作用于**当前激活页签**：这是单引擎时代就有的语义，
+        // 开机时拉起用户上次在用的那一侧。要不要开机同时拉起两个引擎是另一个产品决策，
+        // 不在这批改动范围内（且两个都自动起会一次性吃掉几十 GB 内存，风险更高）。
+        let bootTab = cfg.activeTab
+        let bootSlot = slotFor(bootTab)
+        if cfg.autoStartOnLaunch && !Service.managed(bootSlot) && !Service.status(bootSlot).up {
+            setStarting(bootTab, true)
             let cfgNow = cfg
-            // slot 在主线程捕获后再进后台：启动中途用户切页签，也不该启错引擎
-            let s = slot(cfgNow, cfgNow.activeTab)
             DispatchQueue.global().async { [weak self] in
-                _ = Service.start(cfg: cfgNow, s)
+                _ = Service.start(cfg: cfgNow, bootSlot)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                    self?.starting = false
+                    self?.setStarting(bootTab, false)
                     self?.refresh()
                 }
             }
@@ -3726,7 +3844,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// 状态探测放到后台：curl 最长可能阻塞 2 秒，放主线程会让菜单卡顿
     private var lastPollAt = Date.distantPast
-    private var lastEngineCPU: (at: Date, nanos: UInt64)?
+    /// 引擎 CPU 基线**按页签各存一份**：两个进程的 CPU 时间互不相干，
+    /// 共用一份会让 Chat 的采样被 Image 的采样冲掉，忙判定直接失灵。
+    private var lastEngineCPU: [Tab: (at: Date, nanos: UInt64)] = [:]
     /// 最近一次检测到引擎在忙的时刻。菜单栏的速度显示靠它决定何时隐藏 ——
     /// 两个引擎统一走这个规则。
     private var lastBusyAt = Date.distantPast
@@ -3750,7 +3870,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Thermal.tick()
         // 图像引擎的本机模型清单同理：探测要 spawn python，只能在后台做，
         // 自带 60 秒节流 + 防堆叠；主线程的 installedModels 只读它的缓存。
-        if activeEngine == .mfluxible { MfluxibleModels.tick() }
+        // 双页签下 Image 是**并列常驻**的（不再是"切过去才有"），所以只要它的清单
+        // 可能被用到就持续预热 —— 否则用户第一次展开 Image ▸ 会看到空清单。
+        MfluxibleModels.tick()
         // 展开中的菜单要实时反映新温度，不能等 refresh()（空闲时 5 秒一次）
         updateThermalMenuItem()
         let interval: TimeInterval = busy ? 1.0 : 5.0
@@ -3760,29 +3882,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     /// 引擎进程 CPU 占用是否明显（阈值 25% 单核）。空闲时它的 CPU 时间几乎不涨。
+    ///
+    /// **两个 slot 都要看**：轮询频率是全局的（一个 timer 决定多久探一次），
+    /// 若只看激活页签，另一侧正在生成时会被降频到 5 秒一探，它的状态行与
+    /// `--status` 输出就会明显滞后。CPU 采样是纯系统调用（不联网、不起进程），
+    /// 每 slot 一次，每秒都做也几乎免费。
     private func engineBusy(now: Date) -> Bool {
-        guard let pid = Service.recordedPID, Service.isAlive(pid), let nanos = cpuNanos(of: pid) else {
-            lastEngineCPU = nil
-            return st.reqRunning > 0
+        var busy = false
+        for tab in Tab.allCases {
+            if slotBusy(tab, slotFor(tab), now: now) { busy = true }
         }
-        guard let p = lastEngineCPU else {
-            lastEngineCPU = (now, nanos)      // 第一次只记基线
-            return st.reqRunning > 0
+        return busy
+    }
+
+    /// 单个 slot 的忙判定。CPU 基线按页签各存一份（两个进程的 CPU 时间互不相干）。
+    private func slotBusy(_ tab: Tab, _ s: EngineSlot, now: Date) -> Bool {
+        guard let pid = Service.recordedPID(s), Service.isAlive(pid), let nanos = cpuNanos(of: pid) else {
+            lastEngineCPU[tab] = nil
+            return status(of: tab).reqRunning > 0
+        }
+        guard let p = lastEngineCPU[tab] else {
+            lastEngineCPU[tab] = (now, nanos)      // 第一次只记基线
+            return status(of: tab).reqRunning > 0
         }
         let dCPU = Double(nanos >= p.nanos ? nanos - p.nanos : 0) / 1e9
         let dt = now.timeIntervalSince(p.at)
-        lastEngineCPU = (now, nanos)
+        lastEngineCPU[tab] = (now, nanos)
         if dt > 0, dCPU / dt > 0.25 { return true }
-        return st.reqRunning > 0
+        return status(of: tab).reqRunning > 0
     }
 
+    /// 探测两个 slot 的状态。
+    ///
+    /// **主线程纪律**（批次 1 写在 `withSlotContext` 上的那条，这里正是它的应用场景）：
+    /// 两次探测都在后台队列上**串行**做完，只把两个 `Status` 结果派发回主线程渲染。
+    /// `Service.status(_:)` 已是纯 slot 实现（不读写全局量），所以后台探测期间
+    /// 主线程渲染菜单不会读到半切换的上下文。
+    ///
+    /// 没在跑的 slot 也要探：菜单要如实显示它的 stopped，而不是留着上一次的旧值。
+    /// 开销 = 每 slot 一次本机 loopback HTTP（超时 2s）+ 一次 pid 存活检查，
+    /// 空闲时 5 秒节流下完全可接受。
     func refresh() {
+        // 两个 slot 在主线程就取好值再进后台：后台期间用户若切页签/改端口，
+        // 探测目标也不该跟着漂（与批次 1 启停路径同一纪律）。
+        let cfgNow = cfg
+        let sChat = slot(cfgNow, .chat)
+        let sImage = slot(cfgNow, .image)
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let s = Service.status()
+            let stC = Service.status(sChat)
+            let stI = Service.status(sImage)
             DispatchQueue.main.async {
-                self?.st = s
-                self?.updateOpenMenuValues()   // 已展开的菜单是旧对象，必须原地改
-                self?.rebuildMenu()
+                guard let self = self else { return }
+                self.tabState[.chat]?.status = stC
+                self.tabState[.image]?.status = stI
+                self.updateOpenMenuValues()   // 已展开的菜单是旧对象，必须原地改
+                self.rebuildMenu()
             }
         }
     }
@@ -3802,34 +3956,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // 手写的 isEnabled，改按"target 是否响应 action"判定；而本类实现了全部
         // 四个 action，于是启动/暂停/停止/重启会永远点亮（已实测复现）。
         menu.autoenablesItems = false
+        menu.delegate = self
 
-        // 一次探测，统一快照；所有可用性判定都走 MenuPolicy
-        let owned = Service.managed
-        let isPaused = Service.paused
-        let snap = Snapshot(served: st.up, owned: owned, paused: isPaused, starting: starting,
-                            stopping: stopping)
-        let policy = MenuPolicy(s: snap)
-
-        let external = snap.isExternal
-        let running = snap.isRunning
-
-        // ── 状态区：压到 4 行以内（原来是 7 行）
-        let runVer = Service.runningVersion()
-        let instVer = Service.installedVersion()
-        menu.addItem(richInfo(stateAttributedLine()))
-        // 两个引擎的 KPI 不是一套：Splash 报草稿接受率，mlx-serve 没有（它的推测解码统计
-        // 只进日志 [spec-stats]），但 mlx-serve 有 GPU 负载。所以按引擎分别渲染，
-        // 不能共用一行——否则会显示一堆恒为 0 的假数字。
-        if running {
-            let it = disabled(speedLineText())
+        // ── 状态区：两行，各自带色点，同时反映两侧（设计文档 §3.3 / §9）
+        // 探测结果是 refresh() 在后台队列上按 slot 取好、派发回主线程的 tabState，
+        // 所以这里只读缓存，不在主线程做任何网络探测。
+        for tab in Tab.allCases {
+            menu.addItem(richInfo(stateAttributedLine(for: tab)))
+        }
+        // KPI 行只报**当前激活页签**：两侧都铺出来菜单会长到 8 行以上，
+        // 而 tok/s、TTFT 这类瞬时指标本来就只对"你正在看的那一侧"有意义。
+        // 用全局 activeTab（而非 cfg.activeTab）：speedLineText()/ttftLineText() 读的是
+        // 别名 st，而 st 跟随全局 activeTab —— 两者必须同源，否则可能拿 Image 的
+        // isRunning 去决定要不要显示 Chat 的 tok/s。
+        if snapshot(for: activeTab).isRunning {
+            let it = disabled(kpiSpeedLine())
             it.representedObject = kKpiSpeed      // 供 updateOpenMenuValues 原地更新
             menu.addItem(it)
-        }
-        menu.addItem(disabled("\(modelShortName())  ·  \(baseURL.replacingOccurrences(of: "http://", with: ""))"))
-        if running, let t = ttftLineText() {
-            let it = disabled(t)
-            it.representedObject = kKpiTtft
-            menu.addItem(it)
+            if let t = kpiTtftLine() {
+                let ttft = disabled(t)
+                ttft.representedObject = kKpiTtft
+                menu.addItem(ttft)
+            }
         }
         // 热状态是**机器级**指标，不依赖服务是否在跑，所以始终显示。
         // 实测 macmon 单次采样 251–352ms，绝不能在主线程调 —— Thermal.tick()
@@ -3850,92 +3998,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 .foregroundColor: NSColor.linkColor])
             menu.addItem(install)
         }
-        if let r = runVer, let i = instVer, r != i {
-            menu.addItem(disabled("⚠️ running \(r) ≠ installed \(i) — restart to switch"))
+        // 版本漂移告警：任一侧 running ≠ installed 都提示（哪一侧写清楚）
+        for tab in Tab.allCases {
+            let s = slotFor(tab)
+            if let r = Service.runningVersion(s), let i = Service.installedVersion(s), r != i {
+                menu.addItem(disabled("⚠️ \(tab.displayName): running \(r) ≠ installed \(i) — restart to switch"))
+            }
         }
-        if external { menu.addItem(disabled("⚠️ port held by an external process, not managed by Splash-MLX")) }
-        if starting { menu.addItem(disabled("⏳ loading model…")) }
-        // 图像引擎没有 SSD 落盘窗口，停机文案不套用 LLM 的说法
-        if stopping { menu.addItem(disabled(activeEngine == .mfluxible
-            ? "⏳ stopping…" : "⏳ stopping… flushing SSD cache")) }
-        menu.addItem(.separator())
-
-        // ── 引擎选择：决定下面整组菜单属于哪个引擎。
-        // 两个引擎是互斥的（一次只跑一个），切换时若当前引擎在跑会先停掉。
-        menu.addItem(submenuItem("Engine  ·  \(activeEngine.displayName)", items: engineItems()))
-
-        // ── 模型选择：清单按当前引擎刷新（MLX 走 `mlx-serve list`，Splash 扫目录）
-        menu.addItem(submenuItem("Model  ·  \(modelShortName())", items: modelItems()))
-
-        // 启动：运行中 / 端口被占用时置灰；暂停时充当"继续"
-        let startItem = NSMenuItem(title: isPaused ? "▶  Resume" : "▶  Start",
-                                   action: #selector(startService), keyEquivalent: "s")
-        startItem.target = self
-        startItem.isEnabled = policy.canStart
-        menu.addItem(startItem)
-
-        // 暂停：仅"真正在跑的托管进程"可用；暂停中 / 启动中 / 已停止均置灰
-        let pauseItem = NSMenuItem(title: "⏸  Pause", action: #selector(pauseService), keyEquivalent: "p")
-        pauseItem.target = self
-        pauseItem.isEnabled = policy.canPause
-        menu.addItem(pauseItem)
-
-        // 停止：有托管进程或外部进程时可用；已停止置灰
-        let stopItem = NSMenuItem(title: external ? "■  Stop (external)" : "■  Stop",
-                                  action: #selector(stopService), keyEquivalent: "x")
-        stopItem.target = self
-        stopItem.isEnabled = policy.canStop
-        menu.addItem(stopItem)
-
-        let restartItem = NSMenuItem(title: "⟳  Restart", action: #selector(restartService), keyEquivalent: "r")
-        restartItem.target = self
-        restartItem.isEnabled = policy.canRestart
-        menu.addItem(restartItem)
-
-        // 端口被外部进程占用时，给一个显式接管入口（v1.0 有，v1.1 重写菜单时漏掉了，现恢复）
-        if policy.canTakeOver {
-            let take = NSMenuItem(title: "⇪  Take over as managed",
-                                  action: #selector(takeOver), keyEquivalent: "")
-            take.target = self
-            menu.addItem(take)
+        // 外部进程占端口 / 过渡态：按页签分别提示，不再混成一行
+        for tab in Tab.allCases {
+            let snap = snapshot(for: tab)
+            let label = tab.displayName
+            if snap.isExternal {
+                menu.addItem(disabled("⚠️ \(label): port held by an external process, not managed by Splash-MLX"))
+            }
+            if isStarting(tab) { menu.addItem(disabled("⏳ \(label): loading model…")) }
+            if isStopping(tab) {
+                // 图像引擎没有 SSD 落盘窗口，停机文案不套用 LLM 的说法
+                menu.addItem(disabled(slotFor(tab).engine == .mfluxible
+                    ? "⏳ \(label): stopping…" : "⏳ \(label): stopping… flushing SSD cache"))
+            }
         }
         menu.addItem(.separator())
 
-        // ── 参数设置：8 个参数子菜单收进一个入口（原来平铺占 8 行）
-        // 除 Model / API Key 外，每个子菜单都走 gatedSubmenu —— 引擎不认识的会自动整组置灰。
-        var settingsItems: [NSMenuItem] = []
-        // 探测失败时在这里统一说一次，而不是在 8 个子菜单里各说一遍。
-        // 此时所有参数都保持可选（fail open），提示只是让用户知道"没探测到引擎"。
-        if !Service.flagsProbed {
-            settingsItems.append(disabled("Could not query the engine — options left enabled"))
-            settingsItems.append(.separator())
-        }
-        switch activeEngine {
-        case .splash:    settingsItems += splashSettingsItems()
-        case .mlx:       settingsItems += mlxSettingsItems()
-        case .mfluxible: settingsItems += mfluxibleSettingsItems()
-        }
-        // 渐进式披露：引擎没跑起来时不展开 Settings，菜单保持精简。
-        // 引擎/模型/启停始终在顶层，所以不会出现"想配置却无处可点"的死锁。
-        if running { menu.addItem(submenuItem("Settings", items: settingsItems)) }
-
-        // ── 打开：5 个入口收进一个子菜单（原来平铺占 5 行）
-        let openUI = NSMenuItem(title: "Open Web UI in browser", action: #selector(openWebUI), keyEquivalent: "o")
-        openUI.target = self
-        // noWebUI 是 Splash 的 --no-webui 字段；mfluxible 的 GET / harness 是内置的、
-        // 没有关断口，不该被 Splash 的开关连带置灰（baseURL 用 activePort，自然指向 harness）
-        openUI.isEnabled = policy.canOpenUI && (activeEngine == .mfluxible || !cfg.noWebUI)
-        let copyURL = NSMenuItem(title: "Copy API base URL", action: #selector(copyBaseURL), keyEquivalent: "c")
-        copyURL.target = self
-        var openItems: [NSMenuItem] = [openUI, copyURL, .separator()]
-        for (title, sel) in [("View runtime log", #selector(openLogs)),
-                             ("Open models folder", #selector(openModelDir)),
-                             ("Open config folder", #selector(openConfigDir))] as [(String, Selector)] {
-            let it = NSMenuItem(title: title, action: sel, keyEquivalent: "")
-            it.target = self
-            openItems.append(it)
-        }
-        menu.addItem(submenuItem("Open", items: openItems))
+        // ── 两个页签并列（设计文档 §9 定稿的方案 B）。
+        // 并列而不是"切页签再看"：双引擎并行的价值就在于同时监控两侧，
+        // 切换式会让用户看不到另一个引擎的状态。
+        menu.addItem(buildChatSubmenu())
+        menu.addItem(buildImageSubmenu())
+        menu.addItem(.separator())
 
         // ── 偏好与关于：开关 + 关于收进一个子菜单（原来平铺占 3 行）
         let showName = NSMenuItem(title: "Show model name in menu bar", action: #selector(toggleModelName), keyEquivalent: "")
@@ -3955,7 +4046,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         menu.addItem(submenuItem("Preferences & About", items: [showName, showSpeed, login, .separator(), about]))
         menu.addItem(.separator())
 
-        let quit = NSMenuItem(title: "Quit Splash-MLX (stops the service)",
+        // 文案明确说停两个：双引擎并行后，只停激活那侧会把另一个留成孤儿
+        let quit = NSMenuItem(title: "Quit Splash-MLX (stops both services)",
                               action: #selector(confirmQuit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
@@ -3963,23 +4055,231 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return menu
     }
 
+    /// `Chat ▸` 子菜单：引擎选择（仅 Splash / MLX Serve）+ 模型 + 启停 + Settings + Open。
+    ///
+    /// 整段在 `withTab(.chat)` 里构建：这样 `engineItems()`、`modelItems()`、
+    /// `currentModel`、`splashSettingsItems()`/`mlxSettingsItems()`、`baseURL`、
+    /// `engineModelsDir` 等既有函数读到的全局量都指向 Chat，无需逐个参数化。
+    private func buildChatSubmenu() -> NSMenuItem {
+        let items = withTab(.chat) { () -> [NSMenuItem] in
+            let policy = self.policy(for: .chat)
+            let snap = self.snapshot(for: .chat)
+            var out: [NSMenuItem] = []
+
+            // 引擎：只列 Chat 侧合法的 Splash / MLX Serve。
+            // mfluxible 归 Image 页签独占，在这里出现会是个永远起不来的选项
+            // （chatEngine 不接受 .mfluxible，slot() 只会把它兜底成 mlx）。
+            out.append(submenuItem("Engine  ·  \(cfg.chatEngine == .mfluxible ? Engine.mlx.displayName : cfg.chatEngine.displayName)",
+                                   items: engineItems()))
+            out.append(submenuItem("Model  ·  \(modelShortName())", items: modelItems()))
+
+            out += lifecycleItems(tab: .chat, policy: policy, snap: snap)
+
+            // Settings：按 chatEngine 分发（三套 *SettingsItems 函数体一字未动）。
+            // 渐进式披露按**本 slot** 的 running 独立判断 —— Chat 没起就不展开，
+            // 但这不影响 Image 侧（它有自己的 Settings 入口与自己的判据）。
+            if snap.isRunning {
+                var settingsItems: [NSMenuItem] = []
+                // 探测失败时在这里统一说一次，而不是在 8 个子菜单里各说一遍。
+                // 此时所有参数都保持可选（fail open），提示只是让用户知道"没探测到引擎"。
+                if !Service.flagsProbed {
+                    settingsItems.append(disabled("Could not query the engine — options left enabled"))
+                    settingsItems.append(.separator())
+                }
+                switch cfg.chatEngine {
+                case .splash:    settingsItems += splashSettingsItems()
+                case .mlx:       settingsItems += mlxSettingsItems()
+                case .mfluxible: settingsItems += mlxSettingsItems()   // 兜底：Chat 不会是图像引擎
+                }
+                out.append(submenuItem("Settings", items: settingsItems))
+            }
+            out.append(openSubmenu(tab: .chat, policy: policy))
+            return out
+        }
+        let chatMenu = NSMenu()
+        chatMenu.autoenablesItems = false
+        chatMenu.delegate = self
+        for it in items { chatMenu.addItem(it) }
+        // 记住两个子菜单对象：menuWillOpen 靠**身份比较**认出展开的是哪一侧
+        // （NSMenu 在 Swift 里没有 parentItem，靠标题猜不可靠）
+        chatMenuRef = chatMenu
+        let mi = NSMenuItem(title: "Chat  ·  \(chatTitleSummary())", action: nil, keyEquivalent: "")
+        mi.submenu = chatMenu
+        return mi
+    }
+
+    /// `Image ▸` 子菜单：模型 + 启停 + Settings（恒 mfluxible）+ Open。
+    /// 没有 Engine 子菜单 —— 生图必须走 mfluxible，没有第二个选项，
+    /// 放一个只有一项、且不可改的子菜单纯属噪音。
+    private func buildImageSubmenu() -> NSMenuItem {
+        let items = withTab(.image) { () -> [NSMenuItem] in
+            let policy = self.policy(for: .image)
+            let snap = self.snapshot(for: .image)
+            var out: [NSMenuItem] = []
+
+            out.append(submenuItem("Model  ·  \(modelShortName())", items: modelItems()))
+            out += lifecycleItems(tab: .image, policy: policy, snap: snap)
+
+            // Settings 恒为 mfluxibleSettingsItems()（函数体未动），
+            // 渐进式披露同样按本 slot 的 running 独立判断。
+            if snap.isRunning {
+                var settingsItems: [NSMenuItem] = []
+                if !Service.flagsProbed {
+                    settingsItems.append(disabled("Could not query the engine — options left enabled"))
+                    settingsItems.append(.separator())
+                }
+                settingsItems += mfluxibleSettingsItems()
+                out.append(submenuItem("Settings", items: settingsItems))
+            }
+            out.append(openSubmenu(tab: .image, policy: policy))
+            return out
+        }
+        let imageMenu = NSMenu()
+        imageMenu.autoenablesItems = false
+        imageMenu.delegate = self
+        for it in items { imageMenu.addItem(it) }
+        imageMenuRef = imageMenu
+        let mi = NSMenuItem(title: "Image  ·  \(imageTitleSummary())", action: nil, keyEquivalent: "")
+        mi.submenu = imageMenu
+        return mi
+    }
+
+    /// 两个页签子菜单的引用，供 `menuWillOpen` 做身份比较。
+    /// weak：菜单每次重建都会换一批新对象，旧的由 statusItem.menu 释放，不该被这里留活。
+    private weak var chatMenuRef: NSMenu?
+    private weak var imageMenuRef: NSMenu?
+
+    /// 一个页签的启停四项 + 接管。可用性全部来自**该页签自己的** policy：
+    /// Chat 停着不会让 Image 的 Start 置灰，反之亦然。
+    ///
+    /// selector 成对（`startChatService` / `startImageService`）：页签在编译期固定，
+    /// 运行时不需要从 sender 反推 —— 反推在 `--dump-menu` 这类离线构建下根本拿不到
+    /// （`NSMenuItem.parent` 只在真实展开的菜单层级里才有值）。
+    private func lifecycleItems(tab: Tab, policy: MenuPolicy, snap: Snapshot) -> [NSMenuItem] {
+        let isChat = (tab == .chat)
+        let startSel  = isChat ? #selector(startChatService)   : #selector(startImageService)
+        let pauseSel  = isChat ? #selector(pauseChatService)   : #selector(pauseImageService)
+        let stopSel   = isChat ? #selector(stopChatService)    : #selector(stopImageService)
+        let restartSel = isChat ? #selector(restartChatService) : #selector(restartImageService)
+        let takeSel   = isChat ? #selector(takeOverChat)       : #selector(takeOverImage)
+
+        var out: [NSMenuItem] = []
+        // 启动：运行中 / 端口被占用时置灰；暂停时充当"继续"
+        let startItem = NSMenuItem(title: snap.paused ? "▶  Resume" : "▶  Start",
+                                   action: startSel, keyEquivalent: "")
+        startItem.target = self
+        startItem.isEnabled = policy.canStart
+        out.append(startItem)
+
+        // 暂停：仅"真正在跑的托管进程"可用；暂停中 / 启动中 / 已停止均置灰
+        let pauseItem = NSMenuItem(title: "⏸  Pause", action: pauseSel, keyEquivalent: "")
+        pauseItem.target = self
+        pauseItem.isEnabled = policy.canPause
+        out.append(pauseItem)
+
+        // 停止：有托管进程或外部进程时可用；已停止置灰
+        let stopItem = NSMenuItem(title: snap.isExternal ? "■  Stop (external)" : "■  Stop",
+                                  action: stopSel, keyEquivalent: "")
+        stopItem.target = self
+        stopItem.isEnabled = policy.canStop
+        out.append(stopItem)
+
+        let restartItem = NSMenuItem(title: "⟳  Restart", action: restartSel, keyEquivalent: "")
+        restartItem.target = self
+        restartItem.isEnabled = policy.canRestart
+        out.append(restartItem)
+
+        // 端口被外部进程占用时，给一个显式接管入口
+        if policy.canTakeOver {
+            let take = NSMenuItem(title: "⇪  Take over as managed", action: takeSel, keyEquivalent: "")
+            take.target = self
+            out.append(take)
+        }
+        out.append(.separator())
+        return out
+    }
+
+    /// 一个页签的 Open 子菜单。日志路径与模型目录都读全局量，所以必须在 `withTab` 内构建。
+    private func openSubmenu(tab: Tab, policy: MenuPolicy) -> NSMenuItem {
+        let isChat = (tab == .chat)
+        let logsSel = isChat ? #selector(openChatLogs) : #selector(openImageLogs)
+        let dirSel  = isChat ? #selector(openChatModelDir) : #selector(openImageModelDir)
+        let uiSel   = isChat ? #selector(openChatWebUI) : #selector(openImageWebUI)
+        let copySel = isChat ? #selector(copyChatBaseURL) : #selector(copyImageBaseURL)
+
+        let openUI = NSMenuItem(title: "Open Web UI in browser", action: uiSel, keyEquivalent: "")
+        openUI.target = self
+        // noWebUI 是 Splash 的 --no-webui 字段；mfluxible 的 GET / harness 是内置的、
+        // 没有关断口，不该被 Splash 的开关连带置灰
+        openUI.isEnabled = policy.canOpenUI && (tab == .image || !cfg.noWebUI)
+        let copyURL = NSMenuItem(title: "Copy API base URL", action: copySel, keyEquivalent: "")
+        copyURL.target = self
+        var items: [NSMenuItem] = [openUI, copyURL, .separator()]
+
+        let logs = NSMenuItem(title: "View runtime log", action: logsSel, keyEquivalent: "")
+        logs.target = self
+        items.append(logs)
+        let dir = NSMenuItem(title: "Open models folder", action: dirSel, keyEquivalent: "")
+        dir.target = self
+        items.append(dir)
+        let cfgDir = NSMenuItem(title: "Open config folder", action: #selector(openConfigDir), keyEquivalent: "")
+        cfgDir.target = self
+        items.append(cfgDir)
+        return submenuItem("Open", items: items)
+    }
+
+    /// 子菜单标题的状态摘要，让用户不展开也能一眼看到两侧各自的状态。
+    /// 状态文字与状态行同源（`stateLabel(for:)`），避免两处各说一套。
+    private func chatTitleSummary() -> String { stateLabel(for: .chat) }
+    private func imageTitleSummary() -> String { stateLabel(for: .image) }
+
+    // MARK: 菜单展开 → 同步激活页签
+
+    /// 展开哪个页签的子菜单，菜单栏标题就跟到哪一侧。
+    ///
+    /// 并列式菜单里没有"切页签"这个动作项（§9 定稿菜单树也没有 tab 切换器），
+    /// 而菜单栏标题又只能显示一侧的模型名+速度（两侧都显示太长）。
+    /// 用"你正在看哪一侧"来决定标题跟谁，比凭空加一个切换器自然：
+    /// 点开 Chat 看 Chat 的模型，标题就显示 Chat 的模型。
+    func menuWillOpen(_ menu: NSMenu) {
+        // 靠**对象身份**认出展开的是哪一侧：Swift 的 NSMenu 没暴露 parentItem，
+        // 而按标题前缀猜在标题带状态摘要（"Chat · running…"）时容易误判，
+        // 所以构建时就把两个子菜单记下来，这里直接比对引用。
+        let tab: Tab
+        if menu === chatMenuRef { tab = .chat }
+        else if menu === imageMenuRef { tab = .image }
+        else { return }   // 根菜单或 Settings/Open 等更深层子菜单：不改激活页签
+        guard cfg.activeTab != tab else { return }
+        cfg.activeTab = tab
+        cfg.save()
+        applyTab(cfg, tab)
+        applyStatusButton()
+    }
+
     /// 状态短标签（和版本号拼在同一行，所以不重复图标之外的信息）
-    private func stateLabel() -> String {
-        if stopping { return activeEngine == .mfluxible ? "stopping…" : "stopping (flushing SSD cache…)" }
-        if Service.paused { return "paused (frozen, memory still held)" }
+    ///
+    /// 参数化为「指定页签」：双引擎并行后菜单要同时显示两侧状态，而菜单栏图标
+    /// 只看激活侧，两者都要这个函数，所以页签由调用方给。
+    private func stateLabel(for tab: Tab) -> String {
+        let s = slotFor(tab)
+        let st = status(of: tab)
+        if isStopping(tab) {
+            return s.engine == .mfluxible ? "stopping…" : "stopping (flushing SSD cache…)"
+        }
+        if Service.paused(s) { return "paused (frozen, memory still held)" }
         if st.up {
             // 图像引擎端口通了不等于能生成：/health 的 model_loaded 才是就绪判据。
             // 实测 uvicorn 在 lifespan 里 await engine.load()，端口是加载完才绑的，
             // 所以这一支通常只在"进程活着但模型被换掉/释放"时出现，仍如实报告。
-            if activeEngine == .mfluxible && !st.imageModelLoaded {
+            if s.engine == .mfluxible && !st.imageModelLoaded {
                 return "loading model (quantizing…)"
             }
-            return Service.managed ? "running (managed)" : "running (external)"
+            return Service.managed(s) ? "running (managed)" : "running (external)"
         }
-        if Service.managed || starting {
+        if Service.managed(s) || isStarting(tab) {
             // 首次加载要下权重 + 写 q8 量化缓存（分钟级），期间端口根本还没绑上，
             // /health 不可达。文案必须说清"在加载、要等几分钟"，而不是套用 LLM 的秒级预期。
-            return activeEngine == .mfluxible
+            return s.engine == .mfluxible
                 ? "starting (loading model, may take minutes)"
                 : "starting (waiting for model)"
         }
@@ -3988,11 +4288,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// 状态圆点颜色。与菜单栏图标的三态配色同源（绿=在跑、琥珀=过渡、灰=停），
     /// 让图标与面板文字不会各说一套。
-    private func stateDotColor() -> NSColor {
-        if stopping { return .systemOrange }
-        if Service.paused { return .systemOrange }
-        if st.up { return .systemGreen }
-        if Service.managed || starting { return .systemOrange }
+    private func stateDotColor(for tab: Tab) -> NSColor {
+        if isStopping(tab) { return .systemOrange }
+        if Service.paused(slotFor(tab)) { return .systemOrange }
+        if status(of: tab).up { return .systemGreen }
+        if Service.managed(slotFor(tab)) || isStarting(tab) { return .systemOrange }
         return .tertiaryLabelColor
     }
 
@@ -4007,42 +4307,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return it
     }
 
-    /// 状态行的富文本：● + 状态（按档位上色）+ 引擎与版本（次级色）。
+    /// 单个页签的状态行：`● Chat running (managed)  MLX Serve 26.11.3`。
+    ///
+    /// 两行并列（Chat 一行、Image 一行），各自带色点与各自的引擎/版本 ——
+    /// 这样不用展开子菜单就能同时看到两侧，正是并列式菜单的价值所在。
     /// 圆点只是辅助，状态文字始终存在 —— 不违反「仅用颜色传达信息」。
-    private func stateAttributedLine() -> NSAttributedString {
+    private func stateAttributedLine(for tab: Tab) -> NSAttributedString {
         let out = NSMutableAttributedString()
         let sys = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let small = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         let dotAttrs: [NSAttributedString.Key: Any] = [
-            .font: sys, .foregroundColor: stateDotColor()]
+            .font: sys, .foregroundColor: stateDotColor(for: tab)]
         out.append(NSAttributedString(string: "● ", attributes: dotAttrs))
 
-        let label = stateLabel()
+        // 页签名：小号次要色，与后面的状态文字拉开层级
+        out.append(NSAttributedString(string: tab.displayName + "  ", attributes: [
+            .font: small, .foregroundColor: NSColor.tertiaryLabelColor]))
+
+        let label = stateLabel(for: tab)
         // 状态文字本身也按档位上色（绿/橙/灰），但异常态额外加下划线做第二通道
-        let stateColor: NSColor = stopping ? .systemOrange
-            : (st.up ? .systemGreen
-            : (Service.paused || starting ? .systemOrange : .secondaryLabelColor))
+        let stateColor: NSColor = isStopping(tab) ? .systemOrange
+            : (status(of: tab).up ? .systemGreen
+            : (Service.paused(slotFor(tab)) || isStarting(tab) ? .systemOrange : .secondaryLabelColor))
         out.append(NSAttributedString(string: label, attributes: [
-            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .medium),
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium),
             .foregroundColor: stateColor]))
 
-        let ver = runVersionForStatusLine()
-        out.append(NSAttributedString(string: "  \(activeEngine.displayName) \(ver)", attributes: [
-            .font: sys, .foregroundColor: NSColor.tertiaryLabelColor]))
+        let s = slotFor(tab)
+        let ver = runVersionForStatusLine(tab)
+        out.append(NSAttributedString(string: "  \(s.engine.displayName) \(ver) · \(s.port)", attributes: [
+            .font: small, .foregroundColor: NSColor.tertiaryLabelColor]))
         return out
     }
 
     /// 状态行用的版本号：跑着就显示实际在跑的版本，否则显示已安装版本。
-    private func runVersionForStatusLine() -> String {
-        Service.runningVersion() ?? Service.installedVersion() ?? "?"
+    /// 按 slot 取（`runningVersion(_:)` / `installedVersion(_:)` 都是纯 slot 实现，
+    /// 不碰全局量），所以主线程读它是安全的。
+    private func runVersionForStatusLine(_ tab: Tab) -> String {
+        let s = slotFor(tab)
+        return Service.runningVersion(s) ?? Service.installedVersion(s) ?? "?"
     }
 
-    /// 从 App 包 Resources 里按 @3x → @2x → 1x 顺序取菜单栏图标
+    /// 菜单栏图标：只反映**当前激活页签**（两个都塞进 18px 图标没有意义）。
     private func menuBarIcon() -> NSImage? {
+        // 全局 activeTab：与 st / applyStatusButton 读的同一份状态（见 buildMenu 的说明）
+        let tab = activeTab
         let name: String
-        if stopping { name = "menubar_paused" }        // 停机中：琥珀色过渡态
-        else if Service.paused { name = "menubar_paused" }
-        else if st.up { name = "menubar_running" }
-        else if Service.managed || starting { name = "menubar_paused" }   // 启动中：琥珀色过渡态
+        if isStopping(tab) { name = "menubar_paused" }        // 停机中：琥珀色过渡态
+        else if Service.paused(slotFor(tab)) { name = "menubar_paused" }
+        else if status(of: tab).up { name = "menubar_running" }
+        else if Service.managed(slotFor(tab)) || isStarting(tab) { name = "menubar_paused" }   // 启动中：琥珀色过渡态
         else { name = "menubar_stopped" }
 
         let res = Bundle.main.resourcePath ?? ""
@@ -4262,6 +4576,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                       st.tps, st.accept * 100, st.residentGB)
     }
 
+    /// 根级 KPI 行（速率 / TTFT）。
+    ///
+    /// 这两行挂在菜单**顶层**，但数值来自当前激活页签，而激活页签会随用户展开
+    /// `Chat ▸` / `Image ▸` 而变（见 menuWillOpen）。裸显示 "174 t/s" 就成了歧义源：
+    /// 用户可能以为那是 Chat 的速率，实际是刚展开的 Image 侧。所以**必须带页签前缀**，
+    /// 让每一行都自证归属。两个函数体本身（speedLineText / ttftLineText）不动。
+    private func kpiSpeedLine() -> String { "\(activeTab.displayName): \(speedLineText())" }
+
+    private func kpiTtftLine() -> String? {
+        guard let t = ttftLineText() else { return nil }
+        return "\(activeTab.displayName): \(t)"
+    }
+
     /// TTFT 行；MLX 侧没有上下文上限，改报并发队列。无可显示内容时返回 nil。
     /// 图像引擎没有 TTFT/队列语义，整行不显示。
     private func ttftLineText() -> String? {
@@ -4286,8 +4613,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let menu = statusItem?.menu else { return }
         for it in menu.items {
             switch it.representedObject as? String {
-            case kKpiSpeed: it.title = speedLineText()
-            case kKpiTtft:  it.title = ttftLineText() ?? it.title
+            // 必须用与 buildMenu 同一个 kpi*Line() 包装：这里若直接写 speedLineText()，
+            // 原地刷新会把页签前缀抹掉，展开中的菜单就又变回"不知道是哪一侧"的数字。
+            case kKpiSpeed: it.title = kpiSpeedLine()
+            case kKpiTtft:  it.title = kpiTtftLine() ?? it.title
             // 必须改 attributedTitle：设 title 会把富文本覆盖掉，
             // 展开中的菜单一刷新就退回纯文本、丢掉温度分档配色。
             case kKpiThermal: it.attributedTitle = Thermal.menuAttributedLine()
@@ -4364,6 +4693,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // 列出来等于让用户选到一个起不来的服务（与上一版 TYPE 白名单同一立场）。
         let entries = installedModels()
 
+        // 本函数一定是在 `withTab(tab)` 里被调用的（见 buildChatSubmenu / buildImageSubmenu），
+        // 所以 activeEngine 就是这一侧的引擎；selector 也随之固定到同一侧。
+        let isChat = (activeEngine != .mfluxible)
+        let pickSel = isChat ? #selector(pickChatModel(_:)) : #selector(pickImageModel(_:))
+        let customSel = isChat ? #selector(pickChatCustomModel) : #selector(pickImageCustomModel)
+
         // badge 只对 mlx 生效：它才是「org/repo 包目录 + 根 config.json」这套布局，
         // splash / mfluxible 的清单分别是 owner/repo 与引擎模型 key，判据不适用。
         // 空串（判不出来）时 title 就是纯名字，不留尾随分隔符。
@@ -4379,7 +4714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // 一个不存在的模型；state 混进 badge 则勾选态永远比不上 currentModel。
             // badge 只进 title（纯展示）。
             let it = NSMenuItem(title: name + badge(name),
-                                action: #selector(pickModel(_:)), keyEquivalent: "")
+                                action: pickSel, keyEquivalent: "")
             it.target = self
             it.representedObject = name
             it.state = (name == currentModel) ? .on : .off
@@ -4414,7 +4749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         case .splash:    label = "Custom owner/repo…"
         case .mfluxible: label = "Custom model key…"
         }
-        let custom = NSMenuItem(title: label, action: #selector(pickCustomModel), keyEquivalent: "")
+        let custom = NSMenuItem(title: label, action: customSel, keyEquivalent: "")
         custom.target = self
         items.append(custom)
         return items
@@ -4996,7 +5331,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         panel.prompt = "Use this folder"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         cfg.mfluxible.outputDir = url.path
-        cfg.save(); applyConfig(cfg); askRestart("Output dir set: \(url.path)")
+        // mfluxible 的输出目录只属于 Image 页签
+        cfg.save(); applyConfig(cfg); askRestart("Output dir set: \(url.path)", tab: .image)
     }
 
     /// 手动指定模型目录 —— 兜住"每台电脑路径不一致"和 `--model-dir` 指到别处的情况。
@@ -5015,20 +5351,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return items
     }
 
+    /// 模型目录只属于 **Chat 页签**（modelDirItems 仅出现在 mlxSettingsItems 里，
+    /// Image 侧的 mfluxible 没有"模型发现目录"语义）。所以这两个动作显式 `withTab(.chat)`：
+    /// 菜单项点击发生在构建之后，此时 activeEngine 可能已被 menuWillOpen 切到 mfluxible，
+    /// 不锁上下文就会把路径误写进 splash/mlx 之外的分支。
     @objc func pickModelDir() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.directoryURL = engineModelsDir
+        panel.directoryURL = withTab(.chat) { engineModelsDir }
         panel.prompt = "Use this folder"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        if activeEngine == .mlx { cfg.mlx.modelDir = url.path } else { cfg.modelDirSplash = url.path }
+        withTab(.chat) {
+            if activeEngine == .mlx { cfg.mlx.modelDir = url.path } else { cfg.modelDirSplash = url.path }
+        }
         cfg.save(); applyConfig(cfg); invalidateModelList(); invalidateModelCapsCache(); refresh()
     }
 
     @objc func clearModelDir() {
-        if activeEngine == .mlx { cfg.mlx.modelDir = "" } else { cfg.modelDirSplash = "" }
+        withTab(.chat) {
+            if activeEngine == .mlx { cfg.mlx.modelDir = "" } else { cfg.modelDirSplash = "" }
+        }
         cfg.save(); applyConfig(cfg); invalidateModelList(); invalidateModelCapsCache(); refresh()
     }
 
@@ -5077,56 +5421,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// 恰恰是它能直接选。
     // MARK: 引擎切换
 
+    /// Chat 页签的引擎清单：**只列 Splash 与 MLX Serve**。
+    ///
+    /// mfluxible 归 Image 页签独占，不在这里出现 —— 否则用户会选到一个
+    /// `chatEngine` 根本不接受的值（slot() 只会把它兜底成 mlx），表现为"点了没反应"。
+    /// 勾号按 `cfg.chatEngine` 打（真值），不读 activeEngine：Image 页签激活时
+    /// activeEngine 是 mfluxible，读它会让 Chat 子菜单里两项都不打勾。
     private func engineItems() -> [NSMenuItem] {
-        Engine.allCases.map { e in
+        [Engine.splash, Engine.mlx].map { e in
             let it = NSMenuItem(title: e.displayName, action: #selector(pickEngine(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = e.rawValue
-            it.state = (e == activeEngine) ? .on : .off
+            it.state = (e == cfg.chatEngine) ? .on : .off
             return it
         }
     }
 
-    /// 切换引擎。
+    /// 切换 **Chat 页签**的引擎。
     ///
-    /// **跨页签不再互斥**（这正是双引擎并行的意义）：Chat 与 Image 各占一个端口、
-    /// 各写一个 pidfile，切过去只是把菜单栏的上下文对准另一侧，原先那个引擎继续跑。
+    /// 只有 Chat 子菜单里有 Engine 这一项：Image 页签恒为 mfluxible（生图必须走它），
+    /// 没有可选引擎，所以这里的目标页签恒为 `.chat`，不需要 sender 携带页签归属。
+    /// 也因此 `representedObject` 继续存 Engine 的 rawValue，与页签 stamp 机制不冲突。
     ///
-    /// **同页签内仍必须先停**：Splash 与 MLX Serve 都落在 Chat 这一个 slot 上，
-    /// 直接换会留下"菜单显示 MLX、实际还占着端口跑 Splash"的错乱状态，
-    /// 且新引擎的 pid 会覆盖 pidfile、把旧进程变成孤儿。
+    /// **必须先停**：Splash 与 MLX Serve 都落在 Chat 这一个 slot 上，直接换会留下
+    /// "菜单显示 MLX、实际还占着端口跑 Splash"的错乱状态，且新引擎的 pid 会覆盖
+    /// pidfile、把旧进程变成孤儿。Image 侧完全不受影响（各占端口、各写 pidfile）——
+    /// 这正是双引擎并行与旧版"三引擎互斥"的本质区别。
     @objc func pickEngine(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
-              let e = Engine(rawValue: raw), e != activeEngine else { return }
+              let e = Engine(rawValue: raw),
+              // 只接受 Chat 侧合法的两个引擎；mfluxible 不该出现在这个子菜单里
+              e != .mfluxible, e != cfg.chatEngine else { return }
         // 停机中忽略切换（启停已置灰，这里是第二道保险）
-        guard !stopping else { return }
-        // 目标引擎落在哪个页签：图像引擎独占 Image，其余两个归 Chat
-        let targetTab: Tab = (e == .mfluxible) ? .image : .chat
-        let sameSlot = (targetTab == cfg.activeTab)
-        // 只有同 slot 换引擎才需要停机；跨页签直接切上下文
-        let needStop = sameSlot && (Service.managed || Service.status().up)
+        guard !isStopping(.chat) else { return }
+        let s = slotFor(.chat)
+        let needStop = Service.managed(s) || Service.status(s).up
         // 停机可能等落盘窗口（最长 46s），不能卡主线程 ——
         // **配置必须等旧服务停完再改**：否则等待期间 applyTab/端口探测/
         // 状态栏会提前切到新引擎，菜单显示与实际在跑的进程错乱。
         // 停机窗口用**旧 slot**的分档（此刻 cfg 尚未改动，直接传当前 slot 即可）。
         if needStop {
-            stopping = true
+            setStopping(.chat, true)
             rebuildMenu()
             let cfgOld = cfg
-            let oldSlot = slot(cfgOld, cfgOld.activeTab)
             DispatchQueue.global().async { [weak self] in
-                let msg = Service.stop(cfg: cfgOld, oldSlot)
-                print("[Splash-MLX] engine switch: \(msg)")
+                let msg = Service.stop(cfg: cfgOld, s)
+                print("[Splash-MLX] [Chat] engine switch: \(msg)")
                 DispatchQueue.main.async {
                     guard let self = self else { return }
-                    self.stopping = false
-                    self.applyEngineSelection(e, targetTab)
+                    self.setStopping(.chat, false)
+                    self.applyEngineSelection(e, .chat)
                     self.invalidateModelList()
                     self.refresh()
                 }
             }
         } else {
-            applyEngineSelection(e, targetTab)
+            applyEngineSelection(e, .chat)
             invalidateModelList()
             refresh()
         }
@@ -5157,7 +5507,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // 菜单每次重建都会走到这里，而 MLX 分支要跑 `mlx-serve list`（一个进程）。
         // 刷新频率提到 1 秒后，每秒起一个进程就太浪费了 —— 模型库很少变，缓存 60 秒。
         // 换引擎 / 换模型 / 换模型目录时会主动失效（见 invalidateModelList）。
-        if let c = modelListCache, Date().timeIntervalSince(c.at) < 60 { return c.list }
+        //
+        // **按引擎分键**：双页签下 `buildMenu()` 一次要为 Chat 与 Image 各构建一份清单，
+        // 共用一份缓存会被来回冲掉 —— 每次重建都重跑 `mlx-serve list` + mfluxible 探测
+        // （两者都要 spawn 进程），菜单刷新会明显变卡。分键后各引擎的结果互不覆盖。
+        let key = activeEngine
+        if let c = modelListCache[key], Date().timeIntervalSince(c.at) < 60 { return c.list }
         let list: [ModelEntry]
         switch activeEngine {
         case .mlx:    list = mlxInstalledModels()
@@ -5167,7 +5522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // 探测在后台 tick 里做（要 spawn python），这里只读缓存，绝不阻塞主线程。
         case .mfluxible: list = mfluxibleInstalledModels().map { ModelEntry(name: $0, kind: .image) }
         }
-        modelListCache = (Date(), list)
+        modelListCache[key] = (Date(), list)
         return list
     }
 
@@ -5175,7 +5530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     fileprivate func installedModelNames() -> [String] { installedModels().map { $0.name } }
 
     private func invalidateModelList() {
-        modelListCache = nil
+        modelListCache.removeAll()
         MfluxibleModels.invalidate()
     }
 
@@ -5332,48 +5687,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     // MARK: 动作
 
-    @objc func openWebUI() { NSWorkspace.shared.open(URL(string: baseURL)!) }
-
-    @objc func copyBaseURL() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(baseURL + "/v1", forType: .string)
+    // ── Open 子菜单的动作。成对 selector + `withTab` 定上下文：
+    // 日志路径（engineLogErrPath）、模型目录（engineModelsDir）、Web UI 地址（baseURL）
+    // 全是读全局量的计算属性，所以必须先把上下文切到目标页签再取路径。
+    // 这些动作在主线程同步执行、执行时菜单已关闭，不存在并发读者（同 withTab 的说明）。
+    @objc func openWebUI(_ sender: Any?) { openWebUITab(tabOf(sender)) }
+    @objc func openChatWebUI() { openWebUITab(.chat) }
+    @objc func openImageWebUI() { openWebUITab(.image) }
+    private func openWebUITab(_ tab: Tab) {
+        let url = withTab(tab) { baseURL }
+        guard let u = URL(string: url) else { return }
+        NSWorkspace.shared.open(u)
     }
 
-    @objc func startService() {
-        // 暂停态下"启动"即"继续"
-        if Service.paused {
-            print("[Splash-MLX] \(Service.resume())")
+    @objc func copyBaseURL(_ sender: Any?) { copyBaseURLTab(tabOf(sender)) }
+    @objc func copyChatBaseURL() { copyBaseURLTab(.chat) }
+    @objc func copyImageBaseURL() { copyBaseURLTab(.image) }
+    private func copyBaseURLTab(_ tab: Tab) {
+        let url = withTab(tab) { baseURL }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(url + "/v1", forType: .string)
+    }
+
+    @objc func openLogs(_ sender: Any?) { openLogsTab(tabOf(sender)) }
+    @objc func openChatLogs() { openLogsTab(.chat) }
+    @objc func openImageLogs() { openLogsTab(.image) }
+    private func openLogsTab(_ tab: Tab) {
+        // 按引擎分发：mfluxible 的日志在 ~/.mfluxible/logs/mfluxible-<port>.log
+        let path = withTab(tab) { engineLogErrPath }
+        try? FileManager.default.createDirectory(
+            at: URL(fileURLWithPath: path).deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: path) {
+            FileManager.default.createFile(atPath: path, contents: nil)
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+    }
+
+    @objc func openModelDir(_ sender: Any?) { openModelDirTab(tabOf(sender)) }
+    @objc func openChatModelDir() { openModelDirTab(.chat) }
+    @objc func openImageModelDir() { openModelDirTab(.image) }
+    private func openModelDirTab(_ tab: Tab) {
+        let dir = withTab(tab) { engineModelsDir }
+        NSWorkspace.shared.open(dir)
+    }
+
+    @objc func openConfigDir() { NSWorkspace.shared.open(appSupportDir) }
+
+    /// 启动指定页签的引擎。
+    ///
+    /// 成对 selector（`startChatService` / `startImageService`）只是把页签固化到
+    /// 编译期，真正的逻辑都在这里 —— 见 `tabOf` 上关于为什么不用 `sender.parent` 的说明。
+    @objc func startService(_ sender: Any?) { startTab(tabOf(sender)) }
+
+    @objc func startChatService() { startTab(.chat) }
+    @objc func startImageService() { startTab(.image) }
+
+    private func startTab(_ tab: Tab) {
+        let s = slotFor(tab)
+        // 暂停态下"启动"即"继续"（按该 slot 判，不看另一侧）
+        if Service.paused(s) {
+            print("[Splash-MLX] [\(tab.displayName)] \(Service.resume(s))")
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh() }
             return
         }
-        starting = true
+        setStarting(tab, true)
         rebuildMenu()
         let cfgNow = cfg
-        // slot 在主线程捕获：进后台后用户可能已经切了页签，
-        // 若到那时再读 activeTab，就会启动另一个引擎
-        let s = slot(cfgNow, cfgNow.activeTab)
         DispatchQueue.global().async { [weak self] in
             let msg = Service.start(cfg: cfgNow, s)
-            print("[Splash-MLX] \(msg)")
+            print("[Splash-MLX] [\(tab.displayName)] \(msg)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.starting = false
+                self?.setStarting(tab, false)
                 self?.refresh()
             }
         }
     }
 
-    @objc func pauseService() {
-        print("[Splash-MLX] \(Service.pause())")
+    @objc func pauseService(_ sender: Any?) { pauseTab(tabOf(sender)) }
+    @objc func pauseChatService() { pauseTab(.chat) }
+    @objc func pauseImageService() { pauseTab(.image) }
+
+    private func pauseTab(_ tab: Tab) {
+        print("[Splash-MLX] [\(tab.displayName)] \(Service.pause(slotFor(tab)))")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh() }
     }
 
     /// 端口被外部进程占用时：先杀掉它，再由本 App 重新拉起，纳入托管
-    @objc func takeOver() {
-        starting = true
+    @objc func takeOver(_ sender: Any?) { takeOverTab(tabOf(sender)) }
+    @objc func takeOverChat() { takeOverTab(.chat) }
+    @objc func takeOverImage() { takeOverTab(.image) }
+
+    private func takeOverTab(_ tab: Tab) {
+        let s = slotFor(tab)
+        setStarting(tab, true)
         rebuildMenu()
         let cfgNow = cfg
-        let s = slot(cfgNow, cfgNow.activeTab)
         DispatchQueue.global().async { [weak self] in
             // 只接管本 slot 的端口：另一个引擎占着它自己的端口，绝不能被连带杀掉
             let killed = Service.pidsOnPort(s)
@@ -5382,46 +5792,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             for p in Service.pidsOnPort(s) { kill(p, SIGKILL) }
             try? FileManager.default.removeItem(at: s.pidURL)
             let msg = Service.start(cfg: cfgNow, s)
-            print("[Splash-MLX] take-over: killed external process(es) [\(killed.map(String.init).joined(separator: ","))]; \(msg)")
+            print("[Splash-MLX] [\(tab.displayName)] take-over: killed external process(es) [\(killed.map(String.init).joined(separator: ","))]; \(msg)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.starting = false
+                self?.setStarting(tab, false)
                 self?.refresh()
             }
         }
     }
 
+    /// 退出前停掉**两个**引擎。
+    ///
+    /// 双引擎并行后，只停激活页签会把另一侧留成孤儿：App 退了、菜单栏图标没了，
+    /// 那个进程继续抱着几十 GB 内存和端口不放，用户完全看不出它还在（与 build.sh
+    /// 里那条"pkill App 不会杀引擎子进程"的教训是同一个坑）。
     @objc func confirmQuit() {
+        // 列出真正会被停掉的引擎，让用户确认前就看清影响面（可能有一个、两个或零个）
+        let live = Tab.allCases.filter { t in
+            let s = slotFor(t)
+            return Service.managed(s) || Service.status(s).up
+        }
+        let detail = live.isEmpty
+            ? "No engine is currently running."
+            : live.map { t in
+                let s = slotFor(t)
+                return "· \(t.displayName): \(s.engine.displayName) — \(s.model(in: cfg))"
+              }.joined(separator: "\n")
         let a = NSAlert()
         a.messageText = "Quit Splash-MLX?"
         a.informativeText = """
-        Quitting will also stop the inference service:
-        \(currentModel)
+        Quitting stops BOTH engines:
+        \(detail)
 
-        Reopen Splash-MLX to start it again.
+        Reopen Splash-MLX to start them again.
         """
         a.alertStyle = .warning
-        a.addButton(withTitle: "Quit and stop service")
+        a.addButton(withTitle: live.isEmpty ? "Quit" : "Quit and stop services")
         a.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        if stopping {
+        if anyStopping {
             // SIGTERM 已发出：引擎是独立会话进程，App 退出后它仍会自行落盘退出，
             // 不会被连带强杀 —— 直接 terminate 即可，不必再等窗口。
             NSApp.terminate(nil)
             return
         }
-        // 退出前也要给足落盘窗口（最长 46s）：后台停完再 terminate，
-        // 不在主线程死等 —— 否则退出时菜单栏会卡死到强杀。
-        stopping = true
+        stopAllEngines { NSApp.terminate(nil) }
+    }
+
+    /// 停掉**两个**页签的引擎，完成后回调。
+    ///
+    /// 双引擎并行后，退出时只停激活那一侧会把另一侧留成孤儿：App 退了、菜单栏图标
+    /// 没了，那个进程继续抱着几十 GB 内存和端口不放，用户完全看不出它还在
+    /// （与 build.sh 里"pkill App 不会杀引擎子进程"是同一个坑）。
+    ///
+    /// 两侧都标停机过渡态：菜单在等待期间对两个页签都显示"正在停止…"，
+    /// 避免用户以为某一侧没被停掉而重复下发。落盘窗口最长 46s（mlx 档），
+    /// 所以全程在后台队列，主线程不死等 —— 否则退出时菜单栏会卡死到强杀。
+    func stopAllEngines(completion: @escaping () -> Void) {
+        for t in Tab.allCases { setStopping(t, true) }
         rebuildMenu()
         let cfgNow = cfg
-        let s = slot(cfgNow, cfgNow.activeTab)
+        // 两个 slot 在主线程取好值：停机窗口可能长达 46s，期间配置不该再影响目标
+        let slots = Tab.allCases.map { slot(cfgNow, $0) }
         DispatchQueue.global().async {
-            // 批次 1 只停当前激活 slot；「退出时停掉两个引擎」是批次 2 的
-            // 菜单文案与行为（设计文档 §9：Quit Splash-MLX (stops both services)）。
-            let msg = Service.stop(cfg: cfgNow, s)
-            print("[Splash-MLX] quit: \(msg)")
-            DispatchQueue.main.async { NSApp.terminate(nil) }
+            // 顺序停：先 Chat 再 Image。两侧各自走完整落盘窗口，互不干扰
+            // （pidfile 与端口都是 per-slot 的）。
+            for s in slots {
+                let msg = Service.stop(cfg: cfgNow, s)
+                print("[Splash-MLX] [\(s.tab.displayName)] quit: \(msg)")
+            }
+            DispatchQueue.main.async { completion() }
         }
     }
 
@@ -5435,67 +5875,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         cfg.showSpeed.toggle(); cfg.save(); applyStatusButton()
     }
 
-    @objc func stopService() {
+    @objc func stopService(_ sender: Any?) { stopTab(tabOf(sender)) }
+    @objc func stopChatService() { stopTab(.chat) }
+    @objc func stopImageService() { stopTab(.image) }
+
+    private func stopTab(_ tab: Tab) {
+        let s = slotFor(tab)
         // 优雅停机窗口按引擎分档（Splash 16s / mlx 46s / mfluxible 8s），轮询提前退出；
         // 全程后台队列 + "正在停止…"过渡态，主线程不阻塞。
-        guard !stopping else { return }   // 落盘窗口内重复下发会打断写入
-        stopping = true
+        guard !isStopping(tab) else { return }   // 落盘窗口内重复下发会打断写入
+        setStopping(tab, true)
         rebuildMenu()
         let cfgNow = cfg
-        let s = slot(cfgNow, cfgNow.activeTab)
         DispatchQueue.global().async { [weak self] in
             let msg = Service.stop(cfg: cfgNow, s)
-            print("[Splash-MLX] \(msg)")
+            print("[Splash-MLX] [\(tab.displayName)] \(msg)")
             DispatchQueue.main.async {
-                self?.stopping = false
+                self?.setStopping(tab, false)
                 self?.refresh()
             }
         }
     }
 
-    @objc func restartService() {
+    @objc func restartService(_ sender: Any?) { restartTab(tabOf(sender)) }
+    @objc func restartChatService() { restartTab(.chat) }
+    @objc func restartImageService() { restartTab(.image) }
+
+    /// 重启指定页签。抽出来是因为 `askRestart`（改参数后询问是否重启）也要用它，
+    /// 而那条路径没有 sender —— 它重启的就是用户刚刚改动的那一侧。
+    private func restartTab(_ tab: Tab) {
         // 两阶段过渡态：先"正在停止…"（落盘窗口最长 46s），停完再"loading model…"。
         // 全程后台队列，主线程不阻塞；CLI 仍走 Service.restart 的同步合并路径。
         // 停机中收到重启请求（如改参数后的 askRestart）：不打断落盘，停完后用户再启。
-        guard !stopping else { refresh(); return }
-        stopping = true
+        guard !isStopping(tab) else { refresh(); return }
+        setStopping(tab, true)
         rebuildMenu()
         let cfgNow = cfg
         // 同一个 slot 贯穿"停→启"两阶段：中途切页签不该把重启打到另一个引擎上
-        let s = slot(cfgNow, cfgNow.activeTab)
+        let s = slot(cfgNow, tab)
         DispatchQueue.global().async { [weak self] in
             let stopMsg = Service.stop(cfg: cfgNow, s)
-            print("[Splash-MLX] restart: \(stopMsg)")
+            print("[Splash-MLX] [\(tab.displayName)] restart: \(stopMsg)")
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.stopping = false
-                self.starting = true
+                self.setStopping(tab, false)
+                self.setStarting(tab, true)
                 self.rebuildMenu()
             }
             let msg = Service.start(cfg: cfgNow, s)
-            print("[Splash-MLX] \(msg)")
+            print("[Splash-MLX] [\(tab.displayName)] \(msg)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.starting = false
+                self?.setStarting(tab, false)
                 self?.refresh()
             }
         }
     }
 
-    @objc func pickModel(_ sender: NSMenuItem) {
+    /// 选模型。成对 selector 把页签固定到编译期：
+    /// `setCurrentModel` 按 `activeEngine` 分发写入哪套子配置，而菜单项是在
+    /// `withTab(...)` 里构建的、点击时全局上下文可能已指向另一侧 —— 靠 selector
+    /// 重新把上下文切回去，才能保证写的是正确那一侧的模型字段。
+    /// 模型名仍走 `representedObject`（与页签不冲突，因为页签由 selector 承载）。
+    @objc func pickModel(_ sender: NSMenuItem) { pickModelIn(tabOf(sender), sender) }
+    @objc func pickChatModel(_ sender: NSMenuItem) { pickModelIn(.chat, sender) }
+    @objc func pickImageModel(_ sender: NSMenuItem) { pickModelIn(.image, sender) }
+
+    private func pickModelIn(_ tab: Tab, _ sender: NSMenuItem) {
         guard let m = sender.representedObject as? String else { return }
-        setCurrentModel(m); askRestart("Model switched to \(m)")
+        withTab(tab) { setCurrentModel(m) }
+        askRestart("Model switched to \(m)", tab: tab)
     }
 
-    @objc func pickCustomModel() {
-        let msg: String
-        switch activeEngine {
-        case .mlx:       msg = "Model directory path, or org/repo from the model library"
-        case .splash:    msg = "Hugging Face repository, in owner/repo form"
-        case .mfluxible: msg = "Built-in model key (e.g. qwen-image-2.1); downloaded on first start"
+    @objc func pickCustomModel() { pickCustomModelIn(tabOf(nil)) }
+    @objc func pickChatCustomModel() { pickCustomModelIn(.chat) }
+    @objc func pickImageCustomModel() { pickCustomModelIn(.image) }
+
+    private func pickCustomModelIn(_ tab: Tab) {
+        // 文案与默认值都按目标页签的引擎取，所以整段包在 withTab 里
+        let (msg, current) = withTab(tab) { () -> (String, String) in
+            let m: String
+            switch activeEngine {
+            case .mlx:       m = "Model directory path, or org/repo from the model library"
+            case .splash:    m = "Hugging Face repository, in owner/repo form"
+            case .mfluxible: m = "Built-in model key (e.g. qwen-image-2.1); downloaded on first start"
+            }
+            return (m, currentModel)
         }
         guard let v = askString(title: "Custom model", message: msg,
-                                defaultValue: currentModel), !v.isEmpty else { return }
-        setCurrentModel(v); askRestart("Model switched to \(v)")
+                                defaultValue: current), !v.isEmpty else { return }
+        withTab(tab) { setCurrentModel(v) }
+        askRestart("Model switched to \(v)", tab: tab)
     }
 
     @objc func pickValue(_ sender: NSMenuItem) {
@@ -5591,7 +6060,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         cfg.save()
         applyConfig(cfg)          // 端口一改，探测用的 activePort 必须立刻跟上
-        askRestart("Setting updated: \(v.isEmpty ? "default" : v)")
+        // 重启的必须是**这项参数所属的页签**，不是用户当前停在的那一侧
+        askRestart("Setting updated: \(v.isEmpty ? "default" : v)", tab: tabForTag(sender.tag))
     }
 
     @objc func pickCustom(_ sender: NSMenuItem) {
@@ -5739,7 +6209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         cfg.save()
         applyConfig(cfg)
-        askRestart("Setting updated: \(v)")
+        askRestart("Setting updated: \(v)", tab: tabForTag(tag))
     }
 
     /// 各参数（tag 1…6）对应的自定义弹窗文案与当前值
@@ -5883,22 +6353,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard let v = askString(title: "API Key",
                                 message: "Leave empty for no auth. When set, clients must send Authorization: Bearer <key>",
                                 defaultValue: cfg.apiKey) else { return }
-        cfg.apiKey = v; cfg.save(); askRestart("API key updated")
+        cfg.apiKey = v; cfg.save(); askRestart("API key updated", tab: .chat)
     }
 
-    @objc func clearAPIKey() { cfg.apiKey = ""; cfg.save(); askRestart("API key cleared") }
+    @objc func clearAPIKey() { cfg.apiKey = ""; cfg.save(); askRestart("API key cleared", tab: .chat) }
 
     @objc func setHost() {
         guard let v = askString(title: "Allowed host",
                                 message: "LAN IP of this Mac (e.g. 192.168.1.20) so other devices can reach it",
                                 defaultValue: cfg.allowedHost) else { return }
-        cfg.allowedHost = v; cfg.save(); askRestart("Allowed host set: \(v)")
+        cfg.allowedHost = v; cfg.save(); askRestart("Allowed host set: \(v)", tab: .chat)
     }
 
-    @objc func clearHost() { cfg.allowedHost = ""; cfg.save(); askRestart("Reverted to localhost only") }
+    @objc func clearHost() { cfg.allowedHost = ""; cfg.save(); askRestart("Reverted to localhost only", tab: .chat) }
 
-    @objc func setWebUIOn()  { cfg.noWebUI = false; cfg.save(); askRestart("Web UI enabled") }
-    @objc func setWebUIOff() { cfg.noWebUI = true;  cfg.save(); askRestart("Web UI disabled") }
+    @objc func setWebUIOn()  { cfg.noWebUI = false; cfg.save(); askRestart("Web UI enabled", tab: .chat) }
+    @objc func setWebUIOff() { cfg.noWebUI = true;  cfg.save(); askRestart("Web UI disabled", tab: .chat) }
 
     @objc func toggleLoginItem() {
         let wanted = !cfg.loginItem
@@ -5929,21 +6399,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         refresh()
     }
-
-    @objc func openLogs() {
-        // 按引擎分发：mfluxible 的日志在 ~/.mfluxible/logs/mfluxible-<port>.log
-        let path = engineLogErrPath
-        try? FileManager.default.createDirectory(
-            at: URL(fileURLWithPath: path).deletingLastPathComponent(),
-            withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: path) {
-            FileManager.default.createFile(atPath: path, contents: nil)
-        }
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
-    }
-
-    @objc func openModelDir()  { NSWorkspace.shared.open(engineModelsDir) }
-    @objc func openConfigDir() { NSWorkspace.shared.open(appSupportDir) }
 
     /// 没装 macmon 时的安装指引。面板那行只是入口，这里说清三件事：
     /// 为什么需要它（Apple Silicon 上 pmset/powermetrics 都给不出 °C）、
@@ -5983,17 +6438,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func showAbout() {
         // 版本号只认 Info.plist，避免两处各写一份对不上
         let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        // 双引擎并行：About 里两个 slot 都报，否则会误以为只有激活那一侧存在。
+        // 每侧的引擎/版本/模型/进程都按各自 slot 取（纯 slot 实现，不依赖全局量）。
+        let lines = Tab.allCases.map { tab -> String in
+            let s = slotFor(tab)
+            let model = withTab(tab) { currentModel }
+            let pid = Service.recordedPID(s).map(String.init) ?? "none"
+            let ver = Service.runningVersion(s) ?? Service.installedVersion(s) ?? "—"
+            return "\(tab.displayName): \(s.engine.displayName) \(ver) · \(model) · pid \(pid) · :\(s.port)"
+        }.joined(separator: "\n")
         let alert = NSAlert()
         alert.messageText = "Splash-MLX \(appVer)"
         alert.informativeText = """
-        Menu-bar controller for the local Splash inference server
+        Menu-bar controller for local Splash / MLX / Mfluxible engines
 
-        Engine: running \(Service.runningVersion() ?? "—") · installed \(Service.installedVersion() ?? "—")
-        Model: \(currentModel)
-        Args: \((activeEngine == .mlx ? cfg.mlx.serveArguments : cfg.serveArguments).joined(separator: " "))
-        Process: \(Service.recordedPID.map(String.init) ?? "none")
+        \(lines)
+
         Config: \(configURL.path)
-        Log: \(engineLogErrPath)
         Login item: \(SMAppService.mainApp.status == .enabled ? "registered" : "not registered")
         """
         alert.addButton(withTitle: "OK")
@@ -6006,39 +6467,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// 兜底：万一某处把 autoenablesItems 又开回来，AppKit 会改调这个方法来决定可用性。
     /// 判定与 rebuildMenu() 里的 isEnabled 走同一套 MenuPolicy，保证两边永不打架。
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        let snap = Snapshot(served: st.up, owned: Service.managed,
-                            paused: Service.paused, starting: starting, stopping: stopping)
-        let p = MenuPolicy(s: snap)
         let a = menuItem.action
-
-        if a == #selector(startService)   { return p.canStart }
-        if a == #selector(pauseService)   { return p.canPause }
-        if a == #selector(stopService)    { return p.canStop }
-        if a == #selector(restartService) { return p.canRestart }
-        if a == #selector(takeOver)       { return p.canTakeOver }
-        if a == #selector(openWebUI)      { return p.canOpenUI && (activeEngine == .mfluxible || !cfg.noWebUI) }
+        // 兜底判定也要**按页签**取快照：成对 selector（startChatService /
+        // startImageService）本身就携带了归属，所以这里能精确判定，
+        // 不需要从 sender 反推（离线构建的菜单反推不到，见 tabOf 上的说明）。
+        for (tab, startSel, pauseSel, stopSel, restartSel, takeSel, uiSel) in [
+            (Tab.chat,  #selector(startChatService),  #selector(pauseChatService),
+                        #selector(stopChatService),   #selector(restartChatService),
+                        #selector(takeOverChat),      #selector(openChatWebUI)),
+            (Tab.image, #selector(startImageService), #selector(pauseImageService),
+                        #selector(stopImageService),  #selector(restartImageService),
+                        #selector(takeOverImage),     #selector(openImageWebUI)),
+        ] {
+            let p = policy(for: tab)
+            if a == startSel   { return p.canStart }
+            if a == pauseSel   { return p.canPause }
+            if a == stopSel    { return p.canStop }
+            if a == restartSel { return p.canRestart }
+            if a == takeSel    { return p.canTakeOver }
+            if a == uiSel {
+                // noWebUI 是 Splash 的开关；mfluxible 的 harness 没有关断口，不受它影响
+                return p.canOpenUI && (tab == .image || !cfg.noWebUI)
+            }
+        }
+        // 无 sender 的旧入口（快捷键等）：退回激活页签的判定
+        let p = policy(for: activeTab)
+        if a == #selector(startService(_:))   { return p.canStart }
+        if a == #selector(pauseService(_:))   { return p.canPause }
+        if a == #selector(stopService(_:))    { return p.canStop }
+        if a == #selector(restartService(_:)) { return p.canRestart }
+        if a == #selector(takeOver(_:))       { return p.canTakeOver }
+        if a == #selector(openWebUI(_:)) {
+            return p.canOpenUI && (activeTab == .image || !cfg.noWebUI)
+        }
         if a == #selector(clearAPIKey)    { return !cfg.apiKey.isEmpty }
         // 引擎不认识的参数：哪怕 autoenablesItems 被谁打开了，也不允许点。
         // 走和 rebuildMenu 同一张 tag→flag 表，保证两处判定范围永远一致
         // （曾经这里只兜底 cache-disk，另外两个同样会被过滤掉的 flag 漏了）。
-        if let flag = flagForTag(menuItem.tag), !Service.flagAvailable(flag) { return false }
-        // 模型包没带对应部件 / 不属于对应分区的参数同样不许点（与 gatedSubmenu 的第二道门同源）
-        let caps = modelCaps(currentModelPackPath)
-        if capGatesForTag(menuItem.tag).contains(where: { !$0.present(in: caps) }) { return false }
+        //
+        // **必须在目标页签的上下文里探测**：flagAvailable 与 currentModelPackPath 都读
+        // activeEngine，而 Chat 与 Image 是不同的引擎。tag 已唯一决定归属（见 tabForTag），
+        // 切到那一侧再判，才不会拿 Chat 的引擎去门控 Image 的参数。
+        let hasFlagGate = flagForTag(menuItem.tag) != nil
+        let capGates = capGatesForTag(menuItem.tag)
+        if hasFlagGate || !capGates.isEmpty {
+            let gateTab = tabForTag(menuItem.tag)
+            return withTab(gateTab) { () -> Bool in
+                if let flag = flagForTag(menuItem.tag), !Service.flagAvailable(flag) { return false }
+                // 模型包没带对应部件 / 不属于对应分区的参数同样不许点（与 gatedSubmenu 的第二道门同源）
+                let caps = modelCaps(currentModelPackPath)
+                if capGates.contains(where: { !$0.present(in: caps) }) { return false }
+                return true
+            }
+        }
         return true
     }
 
     // MARK: 辅助
 
-    private func askRestart(_ what: String) {
-        guard Service.managed || st.up else { refresh(); return }
+    /// 改动某项设置后询问是否重启。`tab` 指明重启哪一侧 —— 用户可能停在 Chat、
+    /// 却在 Image 的 Settings 里改了参数，此时必须重启 Image，而不是激活页签。
+    private func askRestart(_ what: String, tab: Tab) {
+        let s = slotFor(tab)
+        guard Service.managed(s) || status(of: tab).up else { refresh(); return }
         let alert = NSAlert()
         alert.messageText = what
-        alert.informativeText = "This takes effect only after the service restarts. Restart now?"
+        alert.informativeText = "This takes effect only after the \(tab.displayName) service restarts. Restart now?"
         alert.addButton(withTitle: "Restart now")
         alert.addButton(withTitle: "Later")
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn { restartService() } else { refresh() }
+        if alert.runModal() == .alertFirstButtonReturn { restartTab(tab) } else { refresh() }
     }
 
     private func askString(title: String, message: String, defaultValue: String) -> String? {
@@ -6242,13 +6740,16 @@ func runCLI(_ argv: [String]) -> Bool {
             print(pad(name, 20) + pad(yn(p.canStart), 8) + pad(yn(p.canPause), 8) + pad(yn(p.canStop), 8) + pad(yn(p.canRestart), 8) + pad(yn(p.canTakeOver), 8) + yn(p.canOpenUI))
         }
         print(String(repeating: "─", count: 70))
-        let s = Service.status()
-        let live = Snapshot(served: s.up, owned: Service.managed,
-                            paused: Service.paused, starting: false)
+        // live 行报的是 selectedTab（CLI 入口已 applyTab）；真值表对两个 slot 通用，
+        // 因为 MenuPolicy 的规则与引擎无关，差异只在喂进去的 Snapshot。
+        let liveSlot = slot(cfg, selectedTab)
+        let s = Service.status(liveSlot)
+        let live = Snapshot(served: s.up, owned: Service.managed(liveSlot),
+                            paused: Service.paused(liveSlot), starting: false)
         let lp = MenuPolicy(s: live)
         let label = live.paused ? "paused (managed)" : live.isLoading ? "starting (loading)"
                   : live.isExternal ? "external process" : live.served ? "running (managed)" : "stopped"
-        print("live:      \(label)")
+        print("live:      [\(selectedTab.displayName)] \(label)")
         print("           start \(yn(lp.canStart))  pause \(yn(lp.canPause))  stop \(yn(lp.canStop))  restart \(yn(lp.canRestart))  take \(yn(lp.canTakeOver))")
     case "--dump-menu":
         // 走与 App 完全相同的构建路径，再让 AppKit 跑一遍它的启用校验，
@@ -6257,7 +6758,13 @@ func runCLI(_ argv: [String]) -> Bool {
         app.setActivationPolicy(.accessory)
         let d = AppDelegate()
         d.cfg = Config.load()
-        d.st = Service.status()
+        applyTab(d.cfg, d.cfg.activeTab)
+        // **两个 slot 都要探并塞进 tabState**：菜单是并列式，Chat 与 Image 的
+        // 可用性各自独立判定，只填一侧会让另一侧永远显示 stopped。
+        // 这正是双引擎并行验收要看的东西（一侧 running、另一侧 stopped 时各自是否正确）。
+        for t in Tab.allCases {
+            d.tabState[t]?.status = Service.status(slot(d.cfg, t))
+        }
         let menu = d.buildMenu()
 
         // 递归打印（子菜单也走 AppKit 的校验）；信息行单独标注，便于核对顶部布局
