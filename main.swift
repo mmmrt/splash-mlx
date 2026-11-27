@@ -1199,6 +1199,12 @@ private func capGatesForTag(_ tag: Int) -> [AppDelegate.ModelCapGate] {
 private let kSSTOP: UInt32 = 4
 private let kSZOMB: UInt32 = 5
 
+/// 标记两个页签子菜单（见 tabForMenu）。用带前缀的哨兵串而非 "Chat"/"Image"，
+/// 避免与任何未来可能出现的同名子菜单撞上。子菜单的 NSMenu.title 不在 UI 显示
+/// （显示的是包着它的 NSMenuItem.title），所以拿它做识别对用户不可见。
+private let kMenuTabChat  = "tab:chat"
+private let kMenuTabImage = "tab:image"
+
 /// 标记需要原地更新的菜单行（见 updateOpenMenuValues）
 private let kKpiSpeed = "kpi:speed"
 private let kKpiTtft  = "kpi:ttft"
@@ -3945,6 +3951,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// 把构建好的菜单挂到状态栏
     func rebuildMenu() {
+        // 同 applyStatusButton：statusItem 是 IUO，CLI/测试构造的 AppDelegate 可能没有它。
+        // 各动作入口都会调 rebuildMenu，缺这道 guard 会在非 GUI 路径解包 nil 崩溃。
+        guard let statusItem = statusItem else { return }
         statusItem.menu = buildMenu()
         applyStatusButton()
     }
@@ -4097,12 +4106,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return out
         }
         let chatMenu = NSMenu()
+        chatMenu.title = kMenuTabChat      // 识别用，见 tabForMenu
         chatMenu.autoenablesItems = false
         chatMenu.delegate = self
         for it in items { chatMenu.addItem(it) }
-        // 记住两个子菜单对象：menuWillOpen 靠**身份比较**认出展开的是哪一侧
-        // （NSMenu 在 Swift 里没有 parentItem，靠标题猜不可靠）
-        chatMenuRef = chatMenu
         let mi = NSMenuItem(title: "Chat  ·  \(chatTitleSummary())", action: nil, keyEquivalent: "")
         mi.submenu = chatMenu
         return mi
@@ -4135,19 +4142,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return out
         }
         let imageMenu = NSMenu()
+        imageMenu.title = kMenuTabImage    // 识别用，见 tabForMenu
         imageMenu.autoenablesItems = false
         imageMenu.delegate = self
         for it in items { imageMenu.addItem(it) }
-        imageMenuRef = imageMenu
         let mi = NSMenuItem(title: "Image  ·  \(imageTitleSummary())", action: nil, keyEquivalent: "")
         mi.submenu = imageMenu
         return mi
     }
 
-    /// 两个页签子菜单的引用，供 `menuWillOpen` 做身份比较。
-    /// weak：菜单每次重建都会换一批新对象，旧的由 statusItem.menu 释放，不该被这里留活。
-    private weak var chatMenuRef: NSMenu?
-    private weak var imageMenuRef: NSMenu?
 
     /// 一个页签的启停四项 + 接管。可用性全部来自**该页签自己的** policy：
     /// Chat 停着不会让 Image 的 Start 置灰，反之亦然。
@@ -4235,22 +4238,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     // MARK: 菜单展开 → 同步激活页签
 
-    /// 展开哪个页签的子菜单，菜单栏标题就跟到哪一侧。
+    /// menu → tab 的映射，抽成**纯函数**：它是"展开哪一侧就把菜单栏标题跟到哪一侧"
+    /// 的唯一判据，单独成函数才能在隔离环境里直接断言（menuWillOpen 本身是运行时
+    /// UI 回调，CLI 里触发不了）。
+    ///
+    /// 判据是**子菜单自带的哨兵 title**，不是对象身份比较。这一点很关键：
+    /// `refresh()` 每 1–5 秒就 `rebuildMenu()` 换掉整棵菜单树，而 AppKit 对
+    /// **已经展开**的菜单仍持有旧对象（见 updateOpenMenuValues 的注释）。
+    /// 若用 `menu === chatMenuRef` 比较，refs 指向新树、展开中的却是旧树，
+    /// 于是用户展开菜单 1–5 秒后 tabForMenu 就恒返回 nil —— 标题跟随静默失效。
+    /// title 是实例上的**值**，新旧两棵树各自都带着正确的哨兵，跨重建依然成立。
+    ///
+    /// 返回 nil 表示"这不是页签子菜单"（根菜单、Settings/Open 等更深层子菜单）。
+    func tabForMenu(_ menu: NSMenu) -> Tab? {
+        switch menu.title {
+        case kMenuTabChat:  return .chat
+        case kMenuTabImage: return .image
+        default:            return nil
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        // 只有顶层那两个页签子菜单才改激活页签；展开 Settings/Open 这类更深层
+        // 子菜单不该把标题切走（用户可能正停在 Chat、只是点开 Image 的某个子项）。
+        guard let tab = tabForMenu(menu) else { return }
+        followTab(tab)
+    }
+
+    /// 让菜单栏标题跟随用户正在看/正在操作的页签。
     ///
     /// 并列式菜单里没有"切页签"这个动作项（§9 定稿菜单树也没有 tab 切换器），
-    /// 而菜单栏标题又只能显示一侧的模型名+速度（两侧都显示太长）。
-    /// 用"你正在看哪一侧"来决定标题跟谁，比凭空加一个切换器自然：
-    /// 点开 Chat 看 Chat 的模型，标题就显示 Chat 的模型。
-    func menuWillOpen(_ menu: NSMenu) {
-        // 靠**对象身份**认出展开的是哪一侧：Swift 的 NSMenu 没暴露 parentItem，
-        // 而按标题前缀猜在标题带状态摘要（"Chat · running…"）时容易误判，
-        // 所以构建时就把两个子菜单记下来，这里直接比对引用。
-        let tab: Tab
-        if menu === chatMenuRef { tab = .chat }
-        else if menu === imageMenuRef { tab = .image }
-        else { return }   // 根菜单或 Settings/Open 等更深层子菜单：不改激活页签
+    /// 而菜单栏标题只能显示一侧的模型名+速度（两侧都显示太长）。所以用两个触发点
+    /// 共同维护 activeTab，语义都是"你面对哪一侧，标题就显示哪一侧"：
+    ///   ① `menuWillOpen` —— 展开某侧子菜单时即时跟随（增强，体验更跟手）
+    ///   ② 各动作入口调 `followTab` —— **兜底**。万一某些 macOS 版本对子菜单的
+    ///      delegate 回调行为有差异，只要用户点了那侧的按钮，标题仍会跟过去。
+    /// 两条路都走这一个函数，不会出现"一处改了 activeTab 另一处忘了同步镜像"。
+    func followTab(_ tab: Tab) {
         guard cfg.activeTab != tab else { return }
         cfg.activeTab = tab
+        // 落盘：老版 App 回滚时读到的 engine 镜像必须与激活页签自洽
+        // （见 syncLegacyEngine 的说明）
         cfg.save()
         applyTab(cfg, tab)
         applyStatusButton()
@@ -4383,6 +4411,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     private func applyStatusButton() {
+        // statusItem 是隐式解包可选（NSStatusItem!）。GUI 路径下它在
+        // applicationDidFinishLaunching 里已建好；但 CLI（--dump-menu）构造的
+        // AppDelegate 从不设它。followTab 现在也会走到这里，所以显式 guard，
+        // 避免任何非 GUI 路径触发时解包 nil 崩溃。
+        guard let statusItem = statusItem else { return }
         guard let button = statusItem.button else { return }
         button.image = menuBarIcon()
         // 速度只在"有值"时出现（生成中 + 结束后约 30 秒），空闲时这一块消失，
@@ -5695,6 +5728,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func openChatWebUI() { openWebUITab(.chat) }
     @objc func openImageWebUI() { openWebUITab(.image) }
     private func openWebUITab(_ tab: Tab) {
+        followTab(tab)
         let url = withTab(tab) { baseURL }
         guard let u = URL(string: url) else { return }
         NSWorkspace.shared.open(u)
@@ -5704,6 +5738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func copyChatBaseURL() { copyBaseURLTab(.chat) }
     @objc func copyImageBaseURL() { copyBaseURLTab(.image) }
     private func copyBaseURLTab(_ tab: Tab) {
+        followTab(tab)
         let url = withTab(tab) { baseURL }
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -5714,6 +5749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func openChatLogs() { openLogsTab(.chat) }
     @objc func openImageLogs() { openLogsTab(.image) }
     private func openLogsTab(_ tab: Tab) {
+        followTab(tab)
         // 按引擎分发：mfluxible 的日志在 ~/.mfluxible/logs/mfluxible-<port>.log
         let path = withTab(tab) { engineLogErrPath }
         try? FileManager.default.createDirectory(
@@ -5729,6 +5765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func openChatModelDir() { openModelDirTab(.chat) }
     @objc func openImageModelDir() { openModelDirTab(.image) }
     private func openModelDirTab(_ tab: Tab) {
+        followTab(tab)
         let dir = withTab(tab) { engineModelsDir }
         NSWorkspace.shared.open(dir)
     }
@@ -5745,6 +5782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func startImageService() { startTab(.image) }
 
     private func startTab(_ tab: Tab) {
+        followTab(tab)
         let s = slotFor(tab)
         // 暂停态下"启动"即"继续"（按该 slot 判，不看另一侧）
         if Service.paused(s) {
@@ -5770,6 +5808,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func pauseImageService() { pauseTab(.image) }
 
     private func pauseTab(_ tab: Tab) {
+        followTab(tab)
         print("[Splash-MLX] [\(tab.displayName)] \(Service.pause(slotFor(tab)))")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh() }
     }
@@ -5780,6 +5819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func takeOverImage() { takeOverTab(.image) }
 
     private func takeOverTab(_ tab: Tab) {
+        followTab(tab)
         let s = slotFor(tab)
         setStarting(tab, true)
         rebuildMenu()
@@ -5880,6 +5920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func stopImageService() { stopTab(.image) }
 
     private func stopTab(_ tab: Tab) {
+        followTab(tab)
         let s = slotFor(tab)
         // 优雅停机窗口按引擎分档（Splash 16s / mlx 46s / mfluxible 8s），轮询提前退出；
         // 全程后台队列 + "正在停止…"过渡态，主线程不阻塞。
@@ -5904,6 +5945,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 重启指定页签。抽出来是因为 `askRestart`（改参数后询问是否重启）也要用它，
     /// 而那条路径没有 sender —— 它重启的就是用户刚刚改动的那一侧。
     private func restartTab(_ tab: Tab) {
+        followTab(tab)
         // 两阶段过渡态：先"正在停止…"（落盘窗口最长 46s），停完再"loading model…"。
         // 全程后台队列，主线程不阻塞；CLI 仍走 Service.restart 的同步合并路径。
         // 停机中收到重启请求（如改参数后的 askRestart）：不打断落盘，停完后用户再启。
@@ -5941,6 +5983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func pickImageModel(_ sender: NSMenuItem) { pickModelIn(.image, sender) }
 
     private func pickModelIn(_ tab: Tab, _ sender: NSMenuItem) {
+        followTab(tab)
         guard let m = sender.representedObject as? String else { return }
         withTab(tab) { setCurrentModel(m) }
         askRestart("Model switched to \(m)", tab: tab)
@@ -5951,6 +5994,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func pickImageCustomModel() { pickCustomModelIn(.image) }
 
     private func pickCustomModelIn(_ tab: Tab) {
+        followTab(tab)
         // 文案与默认值都按目标页签的引擎取，所以整段包在 withTab 里
         let (msg, current) = withTab(tab) { () -> (String, String) in
             let m: String
