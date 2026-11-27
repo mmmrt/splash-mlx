@@ -544,7 +544,8 @@ struct EngineSlot {
 /// 自动指向正确引擎、无需逐处改动；真正需要跨 slot 的查询走 `EngineSlot`。
 var activeEngine: Engine = .splash
 
-/// 当前激活的页签。决定 `pidURL` 落到哪个文件 —— 双进程隔离就靠它。
+/// 当前激活的页签。决定无参 `Service.*` 重载作用到哪一侧、以及 `EngineSlot.pidURL`
+/// 落在哪个文件 —— 双进程隔离就靠它。
 var activeTab: Tab = .chat
 
 /// 当前生效的配置对象。`applyTab` 同步写入，`Service.activeSlot` 靠它构造 slot。
@@ -1219,8 +1220,6 @@ private let kLegacyPidFileName = "splash-mlx.pid"
 private func pidFileURL(for tab: Tab) -> URL {
     appSupportDir.appendingPathComponent("splash-mlx-\(tab.rawValue).pid")
 }
-/// 当前激活页签的 pidfile
-private var pidURL:        URL { pidFileURL(for: activeTab) }
 private var logOutPath: String { homeURL().appendingPathComponent("Library/Logs/splashmlx.out.log").path }
 private var logErrPath: String { homeURL().appendingPathComponent("Library/Logs/splashmlx.err.log").path }
 
@@ -6073,6 +6072,77 @@ private func pad(_ s: String, _ width: Int) -> String {
 /// App 运行中则相反 —— 主线程只读缓存，探测交给后台（见 MfluxibleModels）。
 private var cliMode = false
 
+/// 从 CLI 参数里解析 `--chat` / `--image` 页签选择器。
+///
+/// 只扫 `argv[2...]`：`argv[1]` 是子命令本身。返回 nil 表示没带选择器，
+/// 调用方退回 `cfg.activeTab`（与 App 里用户当前看的那一侧一致 ——
+/// CLI 是验收主手段，语义必须和菜单栏对齐，否则"App 里好的、CLI 里不对"）。
+///
+/// 两个都带（`--start --chat --image`）是明确的误用：报错退出，
+/// 而不是悄悄取其中一个 —— 那会停错引擎。
+private func cliTabSelector(_ argv: [String]) -> Tab? {
+    let rest = argv.dropFirst(2)
+    let wantsChat = rest.contains("--chat")
+    let wantsImage = rest.contains("--image")
+    if wantsChat && wantsImage {
+        print("error: --chat and --image are mutually exclusive")
+        exit(2)
+    }
+    if wantsChat { return .chat }
+    if wantsImage { return .image }
+    return nil
+}
+
+/// 打印一个 slot 的完整状态块。CLI `--status` 要同时报两侧，所以这段逻辑
+/// 必须是 per-slot 的、且不依赖全局量 —— 所有探测都显式传入 `s`。
+private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
+    let st = Service.status(s)
+    let title = "\(s.tab.displayName)\(isActive ? "  (active)" : "")"
+    print("")
+    print("── \(title) \(String(repeating: "─", count: max(0, 44 - title.unicodeScalars.count)))")
+    // 版本号探测要跑对应引擎的二进制，走 slot 版本（内部切上下文 + 按引擎分键缓存）
+    let runVer = Service.runningVersion(s) ?? "—"
+    let instVer = Service.installedVersion(s) ?? "—"
+    print("engine:    \(s.engine.displayName) · running \(runVer) · installed \(instVer)")
+    print("model:     \(s.model(in: cfg))")
+    print("port:      \(s.port)")
+    print("pidfile:   \(s.pidURL.path)")
+    print("pid:       \(Service.recordedPID(s).map(String.init) ?? "none")")
+    // 启动参数必须在该 slot 的上下文里拼：cfg.serveArguments 是冻结区，
+    // 函数体 `switch engine` 读的是全局镜像，切过去才能拿到正确那一侧的 argv
+    let args = Service.withSlotContext(s, cfg) { cfg.serveArguments }
+    print("args:      \(args.joined(separator: " "))")
+    let state = Service.paused(s) ? "paused"
+              : (st.up ? (Service.managed(s) ? "running (managed)" : "running (external)") : "stopped")
+    print("state:     \(state)")
+    print("managed:   \(Service.managed(s) ? "pid \(Service.recordedPID(s)!)" : "none")")
+    print("http:      \(st.up ? "ok" : "no response")")
+    if st.up {
+        if s.engine == .mfluxible {
+            // 图像引擎：没有 tok/s，报模型就绪状态与内存
+            if st.imageModelLoaded {
+                print(String(format: "image:     %@ %@ · memory %.1f GB",
+                             st.imageModelName, st.imageQuantize, st.residentGB))
+            } else {
+                print("image:     loading model… (downloading / quantizing)")
+            }
+        } else if s.engine == .mlx {
+            if st.metricsAvailable {
+                // 注意：CLI 每次都是新进程，没有上一次采样做基线，
+                // 所以速率这里永远是 idle —— 要看真实速率得用菜单栏（它有常驻状态）。
+                let sp = st.tps > 0 ? String(format: "%.1f tok/s", st.tps) : "idle"
+                print(String(format: "speed:     %@ · GPU %.0f%% · memory %.1f GB · %d running",
+                             sp, st.gpuPct, st.residentGB, st.reqRunning))
+            } else {
+                print("metrics:   unavailable — model not loaded yet?")
+            }
+        } else {
+            print(String(format: "speed:     %.1f tok/s · accept %.1f%% · memory %.1f GB",
+                         st.tps, st.accept * 100, st.residentGB))
+        }
+    }
+}
+
 func runCLI(_ argv: [String]) -> Bool {
     guard argv.count >= 2 else { return false }
     let cmd = argv[1]
@@ -6086,7 +6156,11 @@ func runCLI(_ argv: [String]) -> Bool {
         print("""
         Splash-MLX CLI
 
-          Splash-MLX --status     Show service state and current arguments
+        Chat and Image run as two independent engines and can be up at the same time.
+        Every command below takes an optional slot selector: --chat or --image.
+        Without one it acts on the currently active tab (the one the menu bar shows).
+
+          Splash-MLX --status     Show BOTH slots: engine, pid, state, port, model
           Splash-MLX --start      Start (detached session; survives quitting this app)
           Splash-MLX --pause      Freeze the process group with SIGSTOP (memory stays held)
           Splash-MLX --resume     Thaw with SIGCONT
@@ -6101,6 +6175,12 @@ func runCLI(_ argv: [String]) -> Bool {
           Splash-MLX --engine-flags  List the serve flags this engine accepts, and which get filtered (debug)
           Splash-MLX --models     List locally available Splash packages as the Model submenu sees them (debug)
           Splash-MLX --thermal    Sample machine temperature synchronously and report each data source (debug)
+
+        Examples:
+          Splash-MLX --start --chat     Start the Chat engine only
+          Splash-MLX --start --image    Start the Image engine only (Chat keeps running)
+          Splash-MLX --stop --image     Stop Image, leave Chat alone
+          Splash-MLX --status           Report both slots
         """)
         return true
     default:
@@ -6108,60 +6188,34 @@ func runCLI(_ argv: [String]) -> Bool {
     }
 
     let cfg = Config.load()
-    applyConfig(cfg)              // 同上：CLI 也要先同步端口再探测
+    // 页签选择器在这里一次性解析并落到全局上下文：后面所有子命令读的都是全局量
+    // （activeEngine / activePort / cfg.serveArguments / Service 的无参重载），
+    // 一次 applyTab 就让它们全部对准目标 slot —— 不必在每个 case 里重复判定。
+    let selectedTab = cliTabSelector(argv) ?? cfg.activeTab
+    applyTab(cfg, selectedTab)    // 同上：CLI 也要先同步引擎与端口再探测
     switch cmd {
     case "--status":
-        let s = Service.status()
+        // 双引擎并行的验收主手段：**无条件报两个 slot**。
+        // `--status --chat` 也照样报两侧 —— 用户排查时最需要看到的就是
+        // "Chat 在跑、Image 也在跑"这种全貌，只报一侧反而误导。
         print("config:    \(configURL.path)")
-        print("engine:    running \(Service.runningVersion() ?? "—") · installed \(Service.installedVersion() ?? "—")")
-        // 按引擎取模型名 —— 原来固定打印 cfg.model（Splash 的字段），
-        // 导致跑着 MLX 时 status 里显示的却是 Splash 的模型
-        let statusModel: String
-        switch activeEngine {
-        case .splash:    statusModel = cfg.model
-        case .mlx:       statusModel = cfg.mlx.model
-        case .mfluxible: statusModel = cfg.mfluxible.model
+        print("active:    \(cfg.activeTab.displayName)")
+        for t in Tab.allCases {
+            printSlotStatus(cfg, slot(cfg, t), t == cfg.activeTab)
         }
-        print("model:     \(statusModel)")
-        print("args:      \(cfg.serveArguments.joined(separator: " "))")
-        let state = Service.paused ? "paused"
-                  : (s.up ? (Service.managed ? "running (managed)" : "running (external)") : "stopped")
-        print("state:     \(state)")
-        print("managed:   \(Service.managed ? "pid \(Service.recordedPID!)" : "none")")
-        print("http:      \(s.up ? "ok" : "no response")")
-        if s.up {
-            if activeEngine == .mfluxible {
-                // 图像引擎：没有 tok/s，报模型就绪状态与内存
-                if s.imageModelLoaded {
-                    print(String(format: "image:     %@ %@ · memory %.1f GB",
-                                 s.imageModelName, s.imageQuantize, s.residentGB))
-                } else {
-                    print("image:     loading model… (downloading / quantizing)")
-                }
-            } else if activeEngine == .mlx {
-                if s.metricsAvailable {
-                    // 注意：CLI 每次都是新进程，没有上一次采样做基线，
-                    // 所以速率这里永远是 idle —— 要看真实速率得用菜单栏（它有常驻状态）。
-                    let sp = s.tps > 0 ? String(format: "%.1f tok/s", s.tps) : "idle"
-                    print(String(format: "speed:     %@ · GPU %.0f%% · memory %.1f GB · %d running",
-                                 sp, s.gpuPct, s.residentGB, s.reqRunning))
-                } else {
-                    print("metrics:   unavailable — model not loaded yet?")
-                }
-            } else {
-                print(String(format: "speed:     %.1f tok/s · accept %.1f%% · memory %.1f GB",
-                             s.tps, s.accept * 100, s.residentGB))
-            }
-        }
+        print("")
         print("login:     \(SMAppService.mainApp.status == .enabled ? "registered" : "not registered")")
     case "--start":
-        print(Service.start(cfg: cfg))
+        let s = slot(cfg, selectedTab)
+        print("[\(s.tab.displayName)] \(Service.start(cfg: cfg, s))")
         Thread.sleep(forTimeInterval: 3)
-        print("http: \(Service.status().up ? "ok" : "no response")")
+        print("http: \(Service.status(s).up ? "ok" : "no response")")
     case "--stop":
-        print(Service.stop(cfg: cfg))
+        let s = slot(cfg, selectedTab)
+        print("[\(s.tab.displayName)] \(Service.stop(cfg: cfg, s))")
     case "--restart":
-        print(Service.restart(cfg: cfg))
+        let s = slot(cfg, selectedTab)
+        print("[\(s.tab.displayName)] \(Service.restart(cfg: cfg, s))")
     case "--states":
         // 全量真值表：所有可达状态的菜单可用性
         let rows: [(String, Snapshot)] = [
@@ -6224,17 +6278,19 @@ func runCLI(_ argv: [String]) -> Bool {
         dump(false, "autoenablesItems = false (what the app runs with)")
         dump(true,  "autoenablesItems = true (AppKit overrides isEnabled)")
     case "--takeover":
-        let killed = Service.pidsOnPort()
+        let s = slot(cfg, selectedTab)
+        let killed = Service.pidsOnPort(s)
         for p in killed { kill(p, SIGTERM) }
         Thread.sleep(forTimeInterval: 1.5)
-        for p in Service.pidsOnPort() { kill(p, SIGKILL) }
-        try? FileManager.default.removeItem(at: pidURL)
+        for p in Service.pidsOnPort(s) { kill(p, SIGKILL) }
+        try? FileManager.default.removeItem(at: s.pidURL)
         print("killed external process(es) [\(killed.map(String.init).joined(separator: ","))]")
-        print(Service.start(cfg: cfg))
+        print("[\(s.tab.displayName)] \(Service.start(cfg: cfg, s))")
         Thread.sleep(forTimeInterval: 3)
-        print("http: \(Service.status().up ? "ok" : "no response")")
+        print("http: \(Service.status(s).up ? "ok" : "no response")")
     case "--pause":
-        print(Service.pause())
+        let s = slot(cfg, selectedTab)
+        print("[\(s.tab.displayName)] \(Service.pause(s))")
     case "--models":
         // 调试验证用：看 Model 子菜单会列出哪些本地已有的包，以及它们来自哪个来源
         let fm = FileManager.default
@@ -6464,7 +6520,8 @@ func runCLI(_ argv: [String]) -> Bool {
             idx = range.location + range.length
         }
     case "--resume":
-        print(Service.resume())
+        let s = slot(cfg, selectedTab)
+        print("[\(s.tab.displayName)] \(Service.resume(s))")
     case "--login-on":
         do {
             try SMAppService.mainApp.register()
