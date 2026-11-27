@@ -707,7 +707,7 @@ private let kTagMfluxWiredLimit = 112  // MFLUXIBLE_MLX_WIRED_LIMIT_MB（MLX wir
 /// mlx-serve **图像模型**专属参数（26.11.3 --help 实测）。tag 接既有最大 112 起，全局不重号。
 /// 这些 flag 引擎层面是认识的，但只对图像（媒体 DiT）模型有意义，所以除 flagAvailable 外
 /// 还要过 ModelCapGate.imageOnly 这道模型分区门；反之 chat 专属项过 .chatOnly。
-private let kTagMlxAneImage      = 113  // --ane-image（图像 DiT 的 MLP 份额搬 ANE，帮助原文点名 Krea / MiniMax-H3）
+private let kTagMlxAneImage      = 113  // --ane-image（图像 DiT 的 MLP 份额搬 ANE；实测仅 Krea 族生效，对 minimax_h3_image 无效）
 private let kTagMlxAneSplit      = 114  // --ane-split（强制媒体 offload 的 ANE 份额 0..1，不按模型校准）
 private let kTagMlxMaxConcurrent = 115  // --max-concurrent（请求队列规模；引擎默认 1）
 
@@ -4187,25 +4187,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // Metrics 不在这里出现：它被强制打开（见 MLXConfig.serveArguments）。
         // 菜单的运行信息栏要靠它取数，做成开关只会让用户把自己看瞎。
 
-        // ── 图像（媒体 DiT）专属。四项语义取自 26.11.3 --help 原文：
+        // ── 图像（媒体 DiT）专属。基础语义取自 26.11.3 --help 原文，
+        //    其中 --ane-image / --ane-video 两项已在 26.11.3 + MiniMax-H3-Image 上
+        //    做过 5 组隔离实测（每组都真拉起引擎跑 2048×2048 文生图），结论一并记在下面。
         //   --ane-image    把图像 DiT 每个 block 的 MLP 拿一份到 ANE 与 GPU 并行（int8/fp16 有损，
-        //                  默认关；帮助原文点名 Krea / MiniMax-H3 / ACE-Step；
-        //                  首次请求校准一次 share（~1s）后复用）
+        //                  默认关；首次请求校准一次 share（~1s）后复用）
+        //                  ⚠️ 对 minimax_h3_image 是 no-op。实测 5 组配置——(--w8a8 --ane-image)、
+        //                  再加 --ane-split 0.5、(--w8a8 --ane-video --ane-split 0.5)、
+        //                  (--ane-image --ane-split 0.5) 不传 w8a8、( --no-w8a8 --ane-image
+        //                  --ane-split 0.5)——引擎日志里 [ane] 一次都没出现，连
+        //                  "image offload ready" / "image offload declined: ..." /
+        //                  "image offload: AppleNeuralEngine framework not present" 三条都没有。
+        //                  这三条字符串在二进制里紧邻 krea: 系列，说明 image 侧 ANE offload 只对
+        //                  Krea/flux2 族实现；--help 原文 "Krea / MiniMax-H3 / ACE-Step" 里的
+        //                  MiniMax-H3 指 video 侧的 minimax_h3，并不覆盖 minimax_h3_image。
         //   --ane-split    强制媒体 offload 的 ANE 份额（0..1），不按模型校准
+        //                  同理对 minimax_h3_image 无效——没有可分的 offload 份额。
         //   --w8a8         图像/视频/音乐/3D DiT 的 linear 层用 rotated per-row int8×int8
         //                  跑在 Neural Accelerators（有损、更快）；M5 级 GPU + 64GiB RAM
         //                  上引擎**默认已开**（本机 M5 Max 128GB 正属此档），低于此配置才需显式开
+        //                  ★ 这才是 minimax_h3_image 真正的加速项：实测 DiT 每步 --no-w8a8 时 6.2s、
+        //                  w8a8 生效时 3.1s（约 2×）；且默认开，所以显式传与不传等价。
+        //   --ane-video    ⚠️ 与 --w8a8 互斥：实测同时传会把 w8a8 关掉（[w8a8] 不再 engaged），
+        //                  而 ANE 侧仍无任何收益。因此本菜单**故意不提供**该项，
+        //                  serveArguments 也永不拼它（别"顺手"补上）。
         //   --max-concurrent  请求队列规模（n+32 个等待后新请求阻塞），默认 1
+        // 参考数据（2048×2048 文生图，M5 Max 128GB，mlx-serve 26.11.3）：峰值内存
+        //   peak_bytes = 27,690,824,548（27.69 GB，与 README 声明的 M5/64GB+ 档 27.6 GB 吻合）；
+        //   端到端 30.5s；1024×1024 请求会在 2048×2048 画布上生成再缩回
+        //   （min_generation_area 4194304），耗时同样 ~30s。
         // 这一组只在图像模型下可用；chat 模型下整组置灰并说明（.imageOnly）。
         items += section("Image model (media DiT)", [
             gatedSubmenu("ANE image offload  --ane-image", tag: kTagMlxAneImage, items: boolItems(
                 on: cfg.mlx.aneImage,
-                onLabel: "Run a share of each image DiT block's MLP on the Neural Engine (lossy int8/fp16)",
-                offLabel: "GPU only (default; share is calibrated once per Mac and model)",
+                onLabel: "Share each image DiT block's MLP to ANE (lossy) — no-op on H3-Image, Krea family only",
+                offLabel: "GPU only (default; share calibrated per Mac+model) — w8a8 is the real win here",
                 tag: kTagMlxAneImage), cap: .imageOnly),
-            gatedSubmenu("ANE split share  --ane-split", tag: kTagMlxAneSplit, items: choiceItems(
+            gatedSubmenu("ANE split share  --ane-split (Krea only)", tag: kTagMlxAneSplit, items: choiceItems(
                 current: cfg.mlx.aneSplit,
-                options: [("", "Calibrated per model (engine default)"),
+                options: [("", "Calibrated per model (engine default) — no-op on H3-Image"),
                           ("0.25", "0.25 — quarter of the media MLP on ANE"),
                           ("0.5", "0.5"), ("0.75", "0.75")],
                 customLabel: "Custom… (0..1)", tag: kTagMlxAneSplit), cap: .imageOnly),
