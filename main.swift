@@ -1191,6 +1191,9 @@ struct ModelCaps {
 }
 /// 按路径缓存：菜单每次展开都重建，不能每次重读几十 MB 的 index.json。
 private var modelCapsCache: [String: ModelCaps] = [:]
+/// 包「量化身份」badge 缓存（见 packBadge）。与 modelCapsCache 同一理由、同一失效点：
+/// 菜单每次展开都会重建整份清单，不能每行都重读 config.json。
+private var packBadgeCache: [String: String] = [:]
 
 private func modelCaps(_ path: String) -> ModelCaps {
     if path.isEmpty { return ModelCaps() }
@@ -1233,8 +1236,13 @@ private func modelCaps(_ path: String) -> ModelCaps {
     return caps
 }
 
-/// 换模型/换引擎/改模型目录后调用，避免拿到上一个包的探测结果
-func invalidateModelCapsCache() { modelCapsCache.removeAll() }
+/// 换模型/换引擎/改模型目录后调用，避免拿到上一个包的探测结果。
+/// packBadgeCache 一并清：它和 modelCapsCache 同为「按包路径缓存的盘上探测结果」，
+/// 失效点完全一致（换模型目录后旧路径的结论必然作废），分开清只会漏。
+func invalidateModelCapsCache() {
+    modelCapsCache.removeAll()
+    packBadgeCache.removeAll()
+}
 // ==== MODEL-CAPS-END ====
 
 /// Splash 真正把模型包落盘的地方（HF 缓存约定）。
@@ -1308,6 +1316,85 @@ private func isImageModelPackage(at dir: URL) -> Bool {
         }
     }
     return false
+}
+
+/// 模型清单条目名 → 包目录。
+/// `mlx-serve list` 给的是 `org/repo` 短名，盘上落在 `<模型目录>/<org>/<repo>`；
+/// Custom 入口也允许直接填绝对路径，所以带 "/" 的原样用（与
+/// `MLXConfig.resolvedModelPath` 同一口径，只是那边多了「不存在就退回按需加载」的语义，
+/// 这里只负责拼路径、存在性交给调用方判）。
+private func mlxPackageDir(_ name: String) -> URL {
+    if name.hasPrefix("/") { return URL(fileURLWithPath: name) }
+    return mlxModelsDir.appendingPathComponent(name)
+}
+
+/// 给菜单条目用的**量化身份 badge**（简短英文串，空串 = 不加 badge）。
+///
+/// 为什么需要它：mlx-serve 的立场是 "any MLX model with a supported architecture"，
+/// 官方 registry 里既收自家转换包、也收上游原始包 —— 所以**不做白名单过滤**
+/// （过滤会与官方立场冲突，也违反 @4670 的纪律「只列 `list` 实际输出的包」）。
+/// 但两者的内存代价差一倍（Qwen-Image-2.1：上游 BF16 实测峰值 30.35 GB vs
+/// 官方 8bit 转换包 README 声明 12.95 GB），用户在菜单里看不出区别就会踩坑。
+/// badge 就是这个「一眼可辨」：
+///   有量化 + 有位宽    → "MLX 4-bit" / "MLX 8-bit"（位宽为整数不带小数，浮点按 %.1f）
+///   有 quantization 无位宽键 → "MLX quantized"
+///   确证无根 config.json → "upstream BF16"（上游 diffusers 原始包，引擎能加载但未量化）
+///   其它一切情形        → ""（不加 badge）
+///
+/// 位宽键有两种写法，必须都认：自家 iQ/8bit 包用 `bits`，而官方
+/// `ddalcu/Qwen-Image-2.1-MLX-Serve-8bit` 用 `dit_bits` / `te_bits`（DiT 与 text
+/// encoder 分别量化）。只认 `bits` 会让那个官方包漏判成 upstream BF16 —— 恰好是最不该误标的一个。
+///
+/// **fail-open 纪律**（与 `ModelCaps.isImage` / `flagAvailable` 一致）：探测失败一律返回空串。
+/// "upstream BF16" 是个带贬义的判断（= 没量化、吃双倍内存），误标比不标更糟，
+/// 所以只有**确证包目录存在且根目录没有 config.json** 时才判它；
+/// 目录读不到 / GGUF 单文件 / JSON 解析失败 / 有 config.json 但无 quantization，
+/// 全部返回空串（宁可不标）。
+private func packBadge(_ dir: URL) -> String {
+    let path = dir.path
+    if path.isEmpty { return "" }
+    if let hit = packBadgeCache[path] { return hit }
+
+    let fm = FileManager.default
+    var isDir: ObjCBool = false
+    // 第一道 fail-open：包目录本身探不到（未下载 / GGUF 单文件 / 权限问题）→ 不标。
+    // 注意这里绝不能顺手判成 upstream BF16：读不到不等于「确认没有 config.json」。
+    guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+        packBadgeCache[path] = ""
+        return ""
+    }
+
+    let cfgURL = dir.appendingPathComponent("config.json")
+    // 第二道：目录在、根 config.json 确实不在 → 上游原始包（diffusers 布局，
+    // 如 Qwen/Qwen-Image-2.1 只有 model_index.json + transformer/config.json）。
+    if !fm.fileExists(atPath: cfgURL.path) {
+        packBadgeCache[path] = "upstream BF16"
+        return "upstream BF16"
+    }
+
+    // 第三道：config.json 在但读不出/解析不了 → 不标（不能因为一次 IO 失败就扣帽子）。
+    guard let data = try? Data(contentsOf: cfgURL),
+          let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        packBadgeCache[path] = ""
+        return ""
+    }
+    // 第四道：没有 quantization 字典（未量化的 mlx-serve 自有包）→ 判据不适用，不标。
+    guard let q = cfg["quantization"] as? [String: Any] else {
+        packBadgeCache[path] = ""
+        return ""
+    }
+
+    let badge: String
+    // bits（iQ-MLX / 8bit 包）优先，缺失退回 dit_bits（官方 Qwen-Image-2.1 转换包）。
+    if let bits = num(q["bits"]) ?? num(q["dit_bits"]), bits > 0 {
+        // 整数位宽不带小数点（4 → "4-bit"）；非整数按一位小数（4.7 → "4.7-bit"）。
+        let width = (bits == bits.rounded()) ? String(Int(bits.rounded())) : String(format: "%.1f", bits)
+        badge = "MLX \(width)-bit"
+    } else {
+        badge = "MLX quantized"
+    }
+    packBadgeCache[path] = badge
+    return badge
 }
 
 /// 目录是否「看起来是模型包」：根有 config.json / model_index.json，或任一 *.safetensors。
@@ -3857,8 +3944,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         // 列出来等于让用户选到一个起不来的服务（与上一版 TYPE 白名单同一立场）。
         let entries = installedModels()
 
+        // badge 只对 mlx 生效：它才是「org/repo 包目录 + 根 config.json」这套布局，
+        // splash / mfluxible 的清单分别是 owner/repo 与引擎模型 key，判据不适用。
+        // 空串（判不出来）时 title 就是纯名字，不留尾随分隔符。
+        let badge: (String) -> String = { name in
+            guard activeEngine == .mlx else { return "" }
+            let b = packBadge(mlxPackageDir(name))
+            return b.isEmpty ? "" : "  —  \(b)"
+        }
+
         func modelItem(_ name: String) -> NSMenuItem {
-            let it = NSMenuItem(title: name, action: #selector(pickModel(_:)), keyEquivalent: "")
+            // ⚠️ representedObject 与 state 比对都必须用**纯模型名**：
+            // pickModel 把 representedObject 直接喂给 setCurrentModel，混进 badge 会切到
+            // 一个不存在的模型；state 混进 badge 则勾选态永远比不上 currentModel。
+            // badge 只进 title（纯展示）。
+            let it = NSMenuItem(title: name + badge(name),
+                                action: #selector(pickModel(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = name
             it.state = (name == currentModel) ? .on : .off
@@ -5751,7 +5852,10 @@ func runCLI(_ argv: [String]) -> Bool {
                 print("  \(title):")
                 if group.isEmpty { print("    (none)") }
                 for e in group {
-                    print("    [\(e.name == configured ? "cfg " : "list")] \(e.name)")
+                    // badge 追加在名字后（判不出来时为空串，输出与改动前逐字节相同）。
+                    // `cfg` 标记的比对仍用纯名字 —— badge 只是展示，不参与任何判定。
+                    let b = packBadge(mlxPackageDir(e.name))
+                    print("    [\(e.name == configured ? "cfg " : "list")] \(e.name)\(b.isEmpty ? "" : "  —  \(b)")")
                 }
             }
             dumpGroup("Chat models ", .chat)
