@@ -2827,9 +2827,13 @@ private func num(_ v: Any?) -> Double? {
 
 enum Service {
 
-    /// 版本探测的两个小缓存：运行中版本按 pid 缓存，已安装版本**按引擎**各查一次
-    /// （双引擎并行时一个进程里会交替探测两侧，单份缓存会被来回冲掉，见下方分键说明）
-    private static var versionCache: (pid: pid_t, version: String?)?
+    /// 版本探测的缓存。
+    ///
+    /// `versionCache` **按 pid 分键**：双引擎并行时 `buildMenu()` 会为两个 slot 各查一次
+    /// 运行中版本，单份缓存在 chat pid 与 image pid 之间来回失效 —— 每次重建菜单都要
+    /// spawn 两个 `lsof`（秒级轮询下每秒两个进程，正是"起进程才是开销大头"那个坑）。
+    /// `installedCache` 按引擎分键同理（见其定义处）。
+    private static var versionCache: [pid_t: String?] = [:]
     private static var installedCache: [Engine: String] = [:]
 
     // MARK: slot 化
@@ -2966,23 +2970,22 @@ enum Service {
     /// 所以从进程可执行文件路径反推：托管进程跑的是
     /// `…/Cellar/splash/<ver>/libexec/python/bin/python3.13`（brew 装）
     /// 或 `…/splash-<ver>-arm64-macos26/…`（release 包解包后手动跑）。
-    static func runningVersion() -> String? {
-        invalidateCachesIfEngineChanged()
-        guard let pid = recordedPID, isAlive(pid) else { return nil }
-        if let cached = versionCache, cached.pid == pid { return cached.version }
+    /// 指定 slot 正在运行的版本。**纯 slot 实现，不碰全局量**，
+    /// 所以可以安全地从后台队列调用（`refresh()` 要一次探两个 slot）。
+    static func runningVersion(_ s: EngineSlot) -> String? {
+        invalidateCachesIfEngineChanged(s.engine)
+        guard let pid = recordedPID(s), isAlive(pid) else { return nil }
+        if let cached = versionCache[pid] { return cached }
         let r = run("/usr/sbin/lsof", ["-p", String(pid), "-a", "-d", "txt", "-Fn"])
         var found: String?
         for line in r.out.split(separator: "\n") where line.hasPrefix("n") {
             if let v = versionFromPath(String(line.dropFirst())) { found = v; break }
         }
-        versionCache = (pid, found)
+        versionCache[pid] = found
         return found
     }
 
-    /// 指定 slot 正在运行的版本（CLI `--status` 要同时报两侧）
-    static func runningVersion(_ s: EngineSlot) -> String? {
-        withSlotContext(s, activeConfig) { runningVersion() }
-    }
+    static func runningVersion() -> String? { runningVersion(activeSlot) }
 
     /// 指定 slot 的可执行文件路径 —— 老 pidfile 迁移要靠它判定进程归属。
     /// 用 libproc `proc_pidpath` 读，**不用 `/bin/ps`**：外部命令在受限执行环境里
@@ -3070,22 +3073,20 @@ enum Service {
 
     /// 「已安装」的版本（`splash --version` → "Splash 1.0.1"）。
     /// 会拉起一个 Python，耗时约 0.3–1s，所以**按引擎**缓存、各查一次。
+    /// 指定 slot 的已安装版本。**纯 slot 实现，不碰全局量**（同上，可后台调用）。
     static func installedVersion(_ s: EngineSlot) -> String? {
-        withSlotContext(s, activeConfig) { installedVersion() }
-    }
-
-    static func installedVersion() -> String? {
-        invalidateCachesIfEngineChanged()
-        if installedQueried[activeEngine] == true { return installedCache[activeEngine] }
-        installedQueried[activeEngine] = true
-        let r = run(engineBin, activeEngine.versionArguments)
+        let engine = s.engine
+        invalidateCachesIfEngineChanged(engine)
+        if installedQueried[engine] == true { return installedCache[engine] }
+        installedQueried[engine] = true
+        let r = run(s.bin, engine.versionArguments)
         let raw = (r.out + r.err).trimmingCharacters(in: .whitespacesAndNewlines)
         if r.status == 0 {
-            switch activeEngine {
+            switch engine {
             case .splash:
                 // "Splash 1.0.1" → 取最后一个 token
                 if let last = raw.split(separator: " ").last, last.contains(where: \.isNumber) {
-                    installedCache[activeEngine] = String(last)
+                    installedCache[engine] = String(last)
                 }
             case .mlx:
                 // 输出是多行：先有一行 `[mem] …` 调试行，然后是 `mlx-serve 26.9.5`、
@@ -3094,7 +3095,7 @@ enum Service {
                 for line in raw.split(separator: "\n") {
                     let t = line.split(separator: " ")
                     if t.first == "mlx-serve", t.count >= 2 {
-                        installedCache[activeEngine] = String(t[1]); break
+                        installedCache[engine] = String(t[1]); break
                     }
                 }
             case .mfluxible:
@@ -3103,13 +3104,15 @@ enum Service {
                 for line in raw.split(separator: "\n") {
                     let t = line.split(separator: " ")
                     if t.first == "mfluxible", t.count >= 2 {
-                        installedCache[activeEngine] = String(t[1]); break
+                        installedCache[engine] = String(t[1]); break
                     }
                 }
             }
         }
-        return installedCache[activeEngine]
+        return installedCache[engine]
     }
+
+    static func installedVersion() -> String? { installedVersion(activeSlot) }
 
     // MARK: 引擎能力探测
 
@@ -3152,7 +3155,7 @@ enum Service {
         installedQueried[engine] = nil
         installedCache[engine] = nil
         // 「正在运行的版本」按 pid 缓存，与引擎无关但同样会因重装而失准，一并清掉
-        versionCache = nil
+        versionCache.removeAll()
     }
 
     /// `<引擎> --help` 里出现的所有长选项名（形如 "--max-cache-disk"）。
@@ -3407,49 +3410,50 @@ enum Service {
     /// 用**解码耗时**而不是墙上时间做分母 —— 详见 status() 里的说明。
     /// 上一次采样的 (输出token累计, 解码耗时累计, 实时token累计)。
     /// 两个 token 来源各有盲区，需要同时跟踪：见 status() 里的说明。
-    private static var lastMLXSample: (t: Date, outTokens: Double, decodeSeconds: Double, live: Double)?
+    /// 上一次采样的 (输出 token 累计, 解码耗时累计, 实时 token 累计)。
+    /// 两个 token 来源各有盲区，需要同时跟踪：见 status() 里的说明。
+    ///
+    /// **按端口分键**：mlx-serve 的计数器是**每进程累计值**，而双引擎并行时
+    /// `refresh()` 每一轮都要探 Chat 与 Image 两个 slot。共用一份基线会有两种错法：
+    ///   ① 拿 Chat 的累计值去减 Image 端口的累计值 → 算出离谱的 tok/s；
+    ///   ② 图像引擎分支每轮都要清基线（防错法①），于是 Chat 的基线刚建就被抹掉，
+    ///      速率**永远**出不来。
+    /// 按端口存就两全：各引擎的累计量互不干扰，也不需要任何清理动作。
+    private static var lastMLXSample: [String: (t: Date, outTokens: Double, decodeSeconds: Double, live: Double)] = [:]
     /// 最近一次真正测到的非零速率。窗口一旦没撞上生成就会返回 0，
-    /// 靠它把上一个真实值留住，并在菜单里标出"多久之前测的"。
-    private static var lastMLXRate: (value: Double, at: Date)?
+    /// 靠它把上一个真实值留住，并在菜单里标出"多久之前测的"。同样按端口分键。
+    private static var lastMLXRate: [String: (value: Double, at: Date)] = [:]
     /// 超过这个年龄就不再显示速率（说明确实空闲了）
     /// 生成结束后速率还保留多久（用户指定 2 秒）。
     private static let kMLXRateMaxAge: Double = 2
-    /// live 计数的历史采样（约 6 秒窗口）。
+    /// live 计数的历史采样（约 6 秒窗口），按端口分键。
     /// `generation_tokens_live` 的更新粒度约 1.6 秒 —— 用 1 秒轮询窗口算差值，
     /// 会一会儿是 0、一会儿一次吞掉一整批（实测显示 273、367，而真实只有 184）。
     /// 所以拿 ~2.5 秒前的采样做基线，跨过它的更新粒度，得到平滑且准确的速率。
-    private static var mlxLiveHistory: [(t: Date, v: Double)] = []
-    /// 上述速率基线属于**哪一个引擎端口**。
-    /// 双引擎并行后，一个进程里会交替探测两个 slot（CLI `--status` 要同时报两侧）。
-    /// 基线只有一份，若拿 Chat(11234) 的累计值去减 Image 端口的累计值，
-    /// 会算出离谱的 tok/s。所以每次进 mlx 分支先比对端口：变了就当作首次采样。
-    /// 代价仅是换 slot 后第一拍没有速率（下一拍即恢复），远小于报错数字。
-    private static var lastMLXSlotPort: String?
-
-    /// 清掉 MLX 速率基线（换引擎 / 换端口时都要清）
-    private static func clearMLXRateState() {
-        mlxLiveHistory.removeAll()
-        lastMLXSample = nil
-    }
+    private static var mlxLiveHistory: [String: [(t: Date, v: Double)]] = [:]
 
     /// 状态探测。已暂停（进程冻结）时直接短路，避免每次轮询都等 curl 超时。
     ///
     /// 按 slot 探测：双引擎并行时，CLI `--status` 与后续的状态行都要在同一个进程里
     /// 拿到**两侧**的状态，而全局量只装得下一个引擎。走 `withSlotContext` 把上下文
     /// 切到目标 slot，函数体内 200 多行探测逻辑无需逐行改成参数传递。
-    static func status(_ s: EngineSlot) -> Status {
-        withSlotContext(s, activeConfig) { status() }
-    }
-
-    static func status() -> Status {
+    /// 探测指定 slot 的状态。
+    ///
+    /// **这是真参数化实现，不靠 `withSlotContext` 切全局量** —— 双页签下 `refresh()`
+    /// 要在后台队列上同时探两侧，而主线程此刻可能正在渲染菜单、读 `activeEngine`
+    /// 与 `currentModel`。若探测靠临时改全局量实现，主线程就会在切换窗口里读到
+    /// 另一侧的引擎（批次 1 写在 `withSlotContext` 上的那条线程纪律）。
+    /// 所以函数体内只读 `sl` 的字段与纯函数 `httpGet`，一个全局量都不碰，
+    /// 可以安全地从任意线程调用。
+    static func status(_ sl: EngineSlot) -> Status {
         var s = Status()
-        if paused { return s }
-        if activeEngine == .mfluxible {
+        if paused(sl) { return s }
+        if sl.engine == .mfluxible {
             // 图像引擎没有 metrics/速率语义：/health 一个端点就给存活 + 模型就绪 + 内存。
             // model_loaded=false 表示还在下载/量化（首次可能很久），菜单据此显示 loading。
-            // 与 Splash 路径同一纪律：清掉 MLX 速率基线，避免切回 mlx 时算出离谱差值
-            clearMLXRateState()
-            let h = httpGet(baseURL + activeEngine.healthPath)
+            // 无需清理 MLX 速率基线：基线已按端口分键（见 lastMLXSample 注释），
+            // 图像引擎的探测不会再影响 Chat 侧的累计量。
+            let h = httpGet(sl.baseURL + sl.healthPath)
             guard h.status == 0, let data = h.out.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return s
@@ -3467,18 +3471,14 @@ enum Service {
             }
             return s
         }
-        if activeEngine == .mlx {
-            // 速率基线跨 slot 不可复用：端口变了说明这次探的是另一个引擎实例，
-            // 拿旧基线相减会得到离谱数字，所以按首次采样处理（见 lastMLXSlotPort 注释）
-            if lastMLXSlotPort != activePort {
-                clearMLXRateState()
-                lastMLXRate = nil
-                lastMLXSlotPort = activePort
-            }
+        if sl.engine == .mlx {
+            // 速率基线按本 slot 的端口取：两个引擎并行探测时各自独立累计，
+            // 既不会跨端口相减算出离谱数字，也不会被另一侧的探测清掉。
+            let rateKey = sl.port
             // 顺序很关键：**先取 /metrics.json**。它能解析出 gauges/counters 就同时证明了
             // "服务活着"和"有数据"，于是这次轮询只需 1 个进程而不是 2 个
             // —— 进程创建才是轮询开销的大头，这一下砍掉一半。
-            let m = httpGet(baseURL + "/metrics.json")
+            let m = httpGet(sl.baseURL + "/metrics.json")
             // 这里有两种"没数据"的形态，必须都挡住：
             //   1) 没开 --metrics  → 返回合法 JSON `{"error":"metrics not enabled …"}`
             //   2) 模型没加载完    → 返回纯文本 `upstream connect failed: …`
@@ -3489,7 +3489,7 @@ enum Service {
             else {
                 // 拿不到 metrics（模型加载中 / 未开 metrics）：退回 /health 只判存活，
                 // 这样"引擎在跑但模型未就绪"仍能被正确识别
-                let h = httpGet(baseURL + "/health")
+                let h = httpGet(sl.baseURL + "/health")
                 if h.status == 0, !h.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     s.up = true
                 }
@@ -3528,9 +3528,11 @@ enum Service {
                 let now = Date()
                 // **每次采样都记**，空闲时也记 —— 否则生成刚开始时历史是空的，
                 // 要等到第 2 次采样才有基线，首次出数就慢了一拍。
-                mlxLiveHistory.append((now, live))
-                mlxLiveHistory.removeAll { now.timeIntervalSince($0.t) > 6 }
-                if let prev = lastMLXSample {
+                var history = mlxLiveHistory[rateKey] ?? []
+                history.append((now, live))
+                history.removeAll { now.timeIntervalSince($0.t) > 6 }
+                mlxLiveHistory[rateKey] = history
+                if let prev = lastMLXSample[rateKey] {
                     var rate: Double?
                     let dOut = outSum - prev.outTokens
                     let dDec = decSum - prev.decodeSeconds
@@ -3548,8 +3550,8 @@ enum Service {
                         // 优先取 ~2.5 秒前的基线（跨过计数器约 1.6 秒的刷新粒度），
                         // 但刚进入生成时还没有那么早的样本 —— 这时退回用最老的样本，
                         // 宁可数字略糙也要尽早出数（原来越是等基线越显得"迟了 2-3 秒"）。
-                        let base = mlxLiveHistory.first { now.timeIntervalSince($0.t) >= 2.5 }
-                                ?? mlxLiveHistory.first
+                        let base = history.first { now.timeIntervalSince($0.t) >= 2.5 }
+                                ?? history.first
                         if let base = base, base.t < now {
                             let dLive = live - base.v
                             let dt = now.timeIntervalSince(base.t)
@@ -3557,17 +3559,17 @@ enum Service {
                         }
                     }
                     if let r = rate, r > 0 {
-                        lastMLXRate = (r, now)
+                        lastMLXRate[rateKey] = (r, now)
                         s.tps = r
                     }
-                    lastMLXSample = (now, outSum, decSum, live)
+                    lastMLXSample[rateKey] = (now, outSum, decSum, live)
                 } else {
-                    lastMLXSample = (now, outSum, decSum, live)   // 第一次采样只记录基线
+                    lastMLXSample[rateKey] = (now, outSum, decSum, live)   // 第一次采样只记录基线
                 }
                 // 本窗口没生成（绝大多数窗口都如此）：沿用上次实测值并标出年龄，
                 // 超过 kMLXRateMaxAge 才当真空闲。否则菜单几乎永远显示 0，
                 // 用户根本没机会看到真实的 tok/s。
-                if s.tps == 0, let lr = lastMLXRate {
+                if s.tps == 0, let lr = lastMLXRate[rateKey] {
                     let age = now.timeIntervalSince(lr.at)
                     if age <= kMLXRateMaxAge {
                         s.tps = lr.value
@@ -3577,10 +3579,14 @@ enum Service {
             }
             return s
         }
-        mlxLiveHistory.removeAll()
-        lastMLXSample = nil   // 换回 Splash 时清掉，避免下次切回来算出离谱的差值
+        // 换回 Splash 时清掉**这个端口**的 mlx 基线，避免下次同一端口又跑 mlx 时
+        // 拿旧累计值相减算出离谱差值。只清本端口的：Chat 若是 mlx，它的基线在
+        // 另一个端口上，不该被 Image/Splash 侧的探测波及（双引擎并行的关键点）。
+        mlxLiveHistory.removeValue(forKey: sl.port)
+        lastMLXSample.removeValue(forKey: sl.port)
+        lastMLXRate.removeValue(forKey: sl.port)
         // Splash 的 /status 既报健康也报数据，同一个端点，所以这次请求在 Splash 路径下才需要
-        let r = httpGet(baseURL + activeEngine.healthPath)
+        let r = httpGet(sl.baseURL + sl.healthPath)
         guard r.status == 0,
               let data = r.out.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -3615,6 +3621,9 @@ enum Service {
            let b = ma["current_bytes"] as? Double { s.residentGB = b / 1_073_741_824.0 }
         return s
     }
+
+    /// 探测当前激活页签（便捷重载，语义与单引擎时代一致）
+    static func status() -> Status { status(activeSlot) }
 }
 
 // MARK: - 菜单状态机（纯函数，可单独验证）
