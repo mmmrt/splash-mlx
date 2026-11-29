@@ -6122,11 +6122,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
         }
 
-        // 过滤死包：Splash 1.3.1 起 incoai/*-Splash 彻底不加载（官方 breaking change，
-        // Config 解码层已把老配置迁移到 mlx-community 替代）。包还在盘上，但列出来会
-        // 误导用户选中、随后静默迁移到未下载的替代并触发下载 —— 索性不显示。
-        // ID 均为 owner/name（目录名不含 "/"），前缀+后缀判定等价于 owner==incoai 且 name 以 -Splash 结尾。
-        out = out.filter { !($0.hasPrefix("incoai/") && $0.hasSuffix("-Splash")) }
+        // 过滤不可独立运行的包（只影响菜单显示，不删配置、不动缓存目录）：
+        //  1) incoai/*-Splash：Splash 1.3.1 起彻底不加载（官方 breaking change，
+        //     Config 解码层已把老配置迁移到 mlx-community 替代）。列出来会误导用户选中、
+        //     随后静默迁移到未下载的替代并触发下载。
+        //  2) incoai/*-DFlash2：投机解码的**草稿头**，由引擎自动搭配目标模型使用，
+        //     本身不是可独立运行的目标模型（家族表见 families.py：Qwen3.8-27B-DFlash2 /
+        //     Qwen3.6-35B-A3B-DFlash2 / Ornith-1.5-122B-DFlash2 / Flint-DFlash2 等皆是）。
+        //     cfg.draftModel 才是它的正经入口（Custom draft model），不该混进 Model 菜单。
+        // ID 均为 owner/name（目录名不含 "/"），前缀 + 后缀判定等价于 owner==incoai
+        // 且 name 以 -Splash / -DFlash2 结尾 —— 只排除这两类，其余一律保留（fail-open）。
+        out = out.filter { id in
+            guard id.hasPrefix("incoai/") else { return true }
+            return !(id.hasSuffix("-Splash") || id.hasSuffix("-DFlash2"))
+        }
         // 只列本机真实已下载的模型：不设兜底清单、不强插 cfg.model ——
         // 空就返回空，由 modelItems 展示 "(no downloaded models)" 信息行。
         return out.sorted()
