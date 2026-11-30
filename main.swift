@@ -120,6 +120,13 @@ private let kMfluxibleBinResolved: String? = resolveEngineBinary("mfluxible-serv
     extraDirs: [homeURL().path + "/.mfluxible/venv/bin"])
 private var kMfluxibleBin: String { kMfluxibleBinResolved ?? (homeURL().path + "/.mfluxible/venv/bin/mfluxible-server") }
 
+/// vmlx 的位置：uv tool 标准安装位 ~/.local/bin，也探测 pipx 位。
+/// 注意 vmlx 没有 --version，resolveEngineBinary 的验证循环会全失败，
+/// 但它 `hits.first` 的回退仍返回正确路径 —— 这是预期行为，不改 resolveEngineBinary。
+private let kVmlxBinResolved: String? = resolveEngineBinary("vmlx", envOverride: "VMLX_BIN",
+    extraDirs: [homeURL().path + "/.local/bin", homeURL().path + "/.local/pipx/venvs/vmlx/bin"])
+private var kVmlxBin: String { kVmlxBinResolved ?? (homeURL().path + "/.local/bin/vmlx") }
+
 /// 引擎进程的 PATH：把它自己所在目录放最前，再接全部探测目录。
 /// 这样无论引擎装在哪个 prefix，它自己拉起的子进程都能找到同伴（splash 的 python 尤其依赖这个）。
 private var engineLaunchPath: String {
@@ -431,12 +438,14 @@ enum Engine: String, Codable, CaseIterable {
     case splash
     case mlx
     case mfluxible
+    case vmlx
 
     var displayName: String {
         switch self {
         case .splash:    return "Splash"
         case .mlx:       return "MLX Serve"
         case .mfluxible: return "Mfluxible (Image)"
+        case .vmlx:      return "vMLX"
         }
     }
 
@@ -445,6 +454,7 @@ enum Engine: String, Codable, CaseIterable {
         case .splash:    return "8000"
         case .mlx:       return "11234"
         case .mfluxible: return "8420"
+        case .vmlx:      return "18000"
         }
     }
 
@@ -454,6 +464,7 @@ enum Engine: String, Codable, CaseIterable {
         case .splash:    return "/status"
         case .mlx:       return "/health"
         case .mfluxible: return "/health"
+        case .vmlx:      return "/health"
         }
     }
 
@@ -466,13 +477,19 @@ enum Engine: String, Codable, CaseIterable {
         case .splash:    return ["serve", "--help"]
         case .mlx:       return ["--help"]
         case .mfluxible: return ["--help"]
+        case .vmlx:      return ["serve", "--help"]
         }
     }
 
-    /// 已安装版本查询的参数。三者都接受 --version，但输出格式不同：
-    /// Splash → "Splash 1.0.1"（取最后一个 token）；mlx-serve → 首行 "mlx-serve 26.9.5"（取第二个）；
-    /// mfluxible → "mfluxible 0.9.3"（实测确认，定位首 token 为 mfluxible 的行取第二个）。
-    var versionArguments: [String] { ["--version"] }
+    /// 已安装版本查询的参数。splash/mlx/mfluxible 都接受 --version（输出格式各异），
+    /// vMLX 没有 --version（实测 rc=2），版本号改走 dist-info 目录名解析
+    /// （见 Service.vmlxInstalledVersion）。
+    var versionArguments: [String] {
+        switch self {
+        case .splash, .mlx, .mfluxible: return ["--version"]
+        case .vmlx:                      return []
+        }
+    }
 }
 
 /// 两个可并行运行的功能页签。
@@ -512,6 +529,7 @@ struct EngineSlot {
         case .splash:    return kSplashBin
         case .mlx:       return kMlxBin
         case .mfluxible: return kMfluxibleBin
+        case .vmlx:      return kVmlxBin
         }
     }
 
@@ -531,6 +549,7 @@ struct EngineSlot {
         case .splash:    return cfg.model
         case .mlx:       return cfg.mlx.model
         case .mfluxible: return cfg.mfluxible.model
+        case .vmlx:      return cfg.vmlx.model
         }
     }
 }
@@ -559,6 +578,7 @@ var engineBin: String {
     case .splash:    return kSplashBin
     case .mlx:       return kMlxBin
     case .mfluxible: return kMfluxibleBin
+    case .vmlx:      return kVmlxBin
     }
 }
 
@@ -605,6 +625,9 @@ func applyTab(_ cfg: Config, _ tab: Tab) {
         case .mfluxible:
             syncPort(cfg.mfluxible.port)
             activeModelDirOverride = ""
+        case .vmlx:
+            syncPort(cfg.vmlx.port)
+            activeModelDirOverride = ""
         }
         effective = e
     case .image:
@@ -638,6 +661,10 @@ func slot(_ cfg: Config, _ tab: Tab) -> EngineSlot {
             return EngineSlot(tab: .chat, engine: e,
                               port: cfg.mlx.port.isEmpty ? Engine.mlx.defaultPort : cfg.mlx.port,
                               modelDirOverride: cfg.mlx.modelDir)
+        case .vmlx:
+            return EngineSlot(tab: .chat, engine: .vmlx,
+                              port: cfg.vmlx.port.isEmpty ? Engine.vmlx.defaultPort : cfg.vmlx.port,
+                              modelDirOverride: "")
         }
     case .image:
         return EngineSlot(tab: .image, engine: .mfluxible,
@@ -841,6 +868,18 @@ private let kTagMfluxWiredLimit = 112  // MFLUXIBLE_MLX_WIRED_LIMIT_MB（MLX wir
 private let kTagMlxAneImage      = 113  // --ane-image（图像 DiT 的 MLP 份额搬 ANE；实测仅 Krea 族生效，对 minimax_h3_image 无效）
 private let kTagMlxAneSplit      = 114  // --ane-split（强制媒体 offload 的 ANE 份额 0..1，不按模型校准）
 private let kTagMlxMaxConcurrent = 115  // --max-concurrent（请求队列规模；引擎默认 1）
+
+/// vMLX 引擎专属参数（tag 接既有最大 115 起，全局不重号）。
+/// 与 mfluxible 同一纪律：不进 kGatedParams / kMlxGatedParams（那是 LLM serve-flag 门控），
+/// 菜单直接列固定档位；defaultTopP / defaultTopK 是隐藏项，不进菜单（手改 config.json 生效）。
+private let kTagVmlxPort             = 116  // --port
+private let kTagVmlxHost             = 117  // --host
+private let kTagVmlxMaxNumSeqs       = 118  // --max-num-seqs
+private let kTagVmlxContinuousBatch  = 119  // --continuous-batching
+private let kTagVmlxPrefixCache      = 120  // --enable-prefix-cache
+private let kTagVmlxEnableThinking   = 121  // --default-enable-thinking
+private let kTagVmlxTemperature      = 122  // --default-temperature
+private let kTagVmlxLogLevel         = 123  // --log-level
 
 /// mfluxible 的模型清单探测脚本（Python，跑在引擎自带 venv 里）。
 ///
@@ -1306,6 +1345,8 @@ private var engineModelsDir: URL {
     // 图像引擎的模型权重由引擎按需下载到 HF 缓存（量化副本另在 ~/.cache/mfluxible），
     // 没有自己的模型库目录 —— Open models folder 指向 HF 缓存最有意义
     case .mfluxible: return hfHubDir
+    // vMLX 同样从 HF 缓存解析模型（serve 传的是快照路径），Open models folder 指向这里
+    case .vmlx: return hfHubDir
     }
 }
 
@@ -2295,6 +2336,124 @@ struct MfluxibleConfig: Codable {
     }
 }
 
+/// vMLX（Python/MLX server，PyPI 包 vmlx）的专属设置。engine == .vmlx 时生效。
+///
+/// 与 splash/mlx 的关键差异：
+/// - 无 --version，版本号从 uv tool 的 dist-info 目录名解析（见 Service.vmlxInstalledVersion）
+/// - serve 传 HF id 会先连 Hub 校验 bundle（网络不通即 BundleIntegrityError 退出），
+///   所以 serveArguments 里把 org/repo 解析成本地快照路径再传（resolvedModelArg）
+/// - 首次 serve 会在快照目录内做一次性 BUNDLE-ALIGNMENT 对齐修复（重写 ~20GB，几分钟），
+///   原始实体文件不动 —— 因此绝不能把用户实体目录直传，只传 HF 快照路径
+struct VmlxConfig: Codable {
+    /// 服务的模型。**存 HF id 形式**（菜单显示/用户选择都是 org/repo），
+    /// 拼命令行时由 resolvedModelArg 解析成本地快照路径。
+    /// 默认包是 dealignai 为 vMLX 定制的 JANG 4-bit MoE VLM bundle（~21.5GB，
+    /// 原生 MTP + vision/video + 262K context，编码/agent 基准优于同规模 Qwen3.6-35B）。
+    /// 注意：该包 README 的请求示例里的仓库名是错的，以下面这个真实名为准。
+    var model: String = "dealignai/Ornith-1.5-35B-A3B-UNCENSORED-JANG_4M"
+    var port: String = "18000"
+    var host: String = "127.0.0.1"
+    var apiKey: String = ""
+    /// --max-num-seqs：并发请求数。留空 = 引擎默认
+    var maxNumSeqs: String = ""
+    /// --continuous-batching：vMLX 的核心优势（实测同规模包 118.6 tok/s）。默认开
+    var continuousBatching: Bool = true
+    /// --enable-prefix-cache：SSD/内存前缀缓存（block disk cache 默认已开）
+    var enablePrefixCache: Bool = false
+    /// --speculative-model：外部草稿模型路径。留空 = 不传
+    /// （本默认包自带原生 MTP 头，不需要外部草稿模型）
+    var speculativeModel: String = ""
+    /// --num-draft-tokens。留空 = 引擎默认
+    var numDraftTokens: String = ""
+    /// --disable-native-mtp：关掉原生 MTP（逃生门）
+    var disableNativeMtp: Bool = false
+    /// --tool-call-parser（auto/qwen3/inkling/...）。留空 = 引擎 auto
+    var toolCallParser: String = ""
+    /// --reasoning-parser（auto/qwen3/...）。留空 = 引擎 auto
+    var reasoningParser: String = ""
+    /// --default-enable-thinking（"true"/"false"）。留空 = 引擎/模型默认。
+    /// 本默认包 reasoning 默认开。
+    var defaultEnableThinking: String = ""
+    /// --default-temperature。留空 = 不传，用包内 jang_config.json 的预设
+    /// （coding 0.6 / general 1.0）
+    var defaultTemperature: String = ""
+    /// --log-level（DEBUG/INFO/WARNING/ERROR）。留空 = 引擎默认
+    var logLevel: String = ""
+    /// --default-top-p / --default-top-k：**隐藏项**，不进菜单，手改 config.json 生效
+    /// （与 Splash 隐藏项同一纪律：隐藏 ≠ 删字段，init(from:) 逐字段回退必须保住）
+    var defaultTopP: String = ""
+    var defaultTopK: String = ""
+
+    init() {}
+
+    /// 逐字段回退：任一字段缺失（老配置）都退回默认值，不整体丢弃配置
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        model                 = (try? c.decode(String.self, forKey: .model))                 ?? model
+        port                  = (try? c.decode(String.self, forKey: .port))                  ?? port
+        host                  = (try? c.decode(String.self, forKey: .host))                  ?? host
+        apiKey                = (try? c.decode(String.self, forKey: .apiKey))                ?? apiKey
+        maxNumSeqs            = (try? c.decode(String.self, forKey: .maxNumSeqs))            ?? maxNumSeqs
+        continuousBatching    = (try? c.decode(Bool.self,   forKey: .continuousBatching))    ?? continuousBatching
+        enablePrefixCache     = (try? c.decode(Bool.self,   forKey: .enablePrefixCache))     ?? enablePrefixCache
+        speculativeModel      = (try? c.decode(String.self, forKey: .speculativeModel))      ?? speculativeModel
+        numDraftTokens        = (try? c.decode(String.self, forKey: .numDraftTokens))        ?? numDraftTokens
+        disableNativeMtp      = (try? c.decode(Bool.self,   forKey: .disableNativeMtp))      ?? disableNativeMtp
+        toolCallParser        = (try? c.decode(String.self, forKey: .toolCallParser))        ?? toolCallParser
+        reasoningParser       = (try? c.decode(String.self, forKey: .reasoningParser))       ?? reasoningParser
+        defaultEnableThinking = (try? c.decode(String.self, forKey: .defaultEnableThinking)) ?? defaultEnableThinking
+        defaultTemperature    = (try? c.decode(String.self, forKey: .defaultTemperature))    ?? defaultTemperature
+        logLevel              = (try? c.decode(String.self, forKey: .logLevel))              ?? logLevel
+        defaultTopP           = (try? c.decode(String.self, forKey: .defaultTopP))           ?? defaultTopP
+        defaultTopK           = (try? c.decode(String.self, forKey: .defaultTopK))           ?? defaultTopK
+    }
+
+    /// 把 org/repo 解析成 HF 缓存快照的本地路径。
+    /// - 绝对路径：原样返回（用户显式指定本地 bundle）
+    /// - org/repo：读 `models--<org>--<repo>/refs/main` 取 commit（**必须 trim**），
+    ///   拼 `snapshots/<commit>`；目录存在才返回该路径
+    /// - 解析不到（未下载/下载中/无 refs）：原样返回 id，让引擎自己去 Hub 拿
+    ///   —— fail-open，与 flagAvailable 的纪律一致，绝不因为解析失败就丢掉用户配置
+    ///
+    /// 为什么必须解析：vmlx serve 传 HF id 时会先连 HuggingFace 校验 bundle
+    /// （实测 502 即 BundleIntegrityError 退出），传本地快照路径则完全离线加载。
+    private func resolvedModelArg() -> String {
+        if model.isEmpty || model.hasPrefix("/") { return model }
+        let repo = hfHubDir.appendingPathComponent(
+            "models--" + model.replacingOccurrences(of: "/", with: "--"))
+        let refsMain = repo.appendingPathComponent("refs/main").path
+        guard let commit = (try? String(contentsOfFile: refsMain))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !commit.isEmpty else { return model }
+        let snap = repo.appendingPathComponent("snapshots").appendingPathComponent(commit)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: snap.path, isDirectory: &isDir),
+              isDir.boolValue else { return model }
+        return snap.path
+    }
+
+    var serveArguments: [String] {
+        var a = ["serve", resolvedModelArg()]
+        if !host.isEmpty                  { a += ["--host", host] }
+        if !port.isEmpty                  { a += ["--port", port] }
+        if !apiKey.isEmpty                { a += ["--api-key", apiKey] }
+        if !maxNumSeqs.isEmpty            { a += ["--max-num-seqs", maxNumSeqs] }
+        if continuousBatching             { a += ["--continuous-batching"] }
+        if enablePrefixCache              { a += ["--enable-prefix-cache"] }
+        if !speculativeModel.isEmpty      { a += ["--speculative-model", speculativeModel] }
+        if !numDraftTokens.isEmpty        { a += ["--num-draft-tokens", numDraftTokens] }
+        if disableNativeMtp               { a += ["--disable-native-mtp"] }
+        if !toolCallParser.isEmpty        { a += ["--tool-call-parser", toolCallParser] }
+        if !reasoningParser.isEmpty       { a += ["--reasoning-parser", reasoningParser] }
+        if !defaultEnableThinking.isEmpty { a += ["--default-enable-thinking", defaultEnableThinking] }
+        if !defaultTemperature.isEmpty    { a += ["--default-temperature", defaultTemperature] }
+        if !defaultTopP.isEmpty           { a += ["--default-top-p", defaultTopP] }
+        if !defaultTopK.isEmpty           { a += ["--default-top-k", defaultTopK] }
+        if !logLevel.isEmpty              { a += ["--log-level", logLevel] }
+        return a
+    }
+}
+
 final class Config: Codable {
     /// 当前激活的页签（Chat / Image）。双引擎并行的开关就在这里 ——
     /// 两个页签的引擎**可以同时运行**，它只决定菜单栏和全局探测上下文对准哪一侧。
@@ -2311,6 +2470,8 @@ final class Config: Codable {
     var mlx = MLXConfig()
     /// mfluxible（图像引擎）的专属设置（engine == .mfluxible 时生效）
     var mfluxible = MfluxibleConfig()
+    /// vMLX 的专属设置（engine == .vmlx 时生效）
+    var vmlx = VmlxConfig()
     /// Splash 默认模型。**1.3.1 起 incoai/*-Splash 包彻底不加载**（官方 Breaking change），
     /// 改用官方指定的等权重 MLX 替代仓库；老配置里的旧包名在 init(from:) 做迁移映射。
     var model: String = "mlx-community/Qwen3.8-27B-4bit"
@@ -2468,6 +2629,7 @@ final class Config: Codable {
             case .splash:    chatEngine = .splash; activeTab = .chat
             case .mlx:       chatEngine = .mlx;    activeTab = .chat
             case .mfluxible: chatEngine = .mlx;    activeTab = .image
+            case .vmlx:      chatEngine = .vmlx;   activeTab = .chat
             }
         }
         if let t: Tab = try? c.decodeIfPresent(Tab.self, forKey: .activeTab) {
@@ -2478,6 +2640,8 @@ final class Config: Codable {
         mlx               = (try? c.decode(MLXConfig.self, forKey: .mlx)) ?? mlx
         // 老配置没有 mfluxible 键：退回默认值，不影响其他字段（逐字段回退纪律）
         mfluxible         = (try? c.decode(MfluxibleConfig.self, forKey: .mfluxible)) ?? mfluxible
+        // 老配置没有 vmlx 键：退回默认值，不影响其他字段（逐字段回退纪律）
+        vmlx              = (try? c.decode(VmlxConfig.self, forKey: .vmlx)) ?? vmlx
         model             = (try? c.decode(String.self, forKey: .model)) ?? model
         // 老配置迁移：Splash 1.3.1 起 incoai/*-Splash 包彻底不加载，官方指定等权重替代。
         // 必须在解码层映射：否则老配置原样读出仍崩，且 splashInstalledModels 会把坏值塞回清单。
@@ -2574,6 +2738,7 @@ final class Config: Codable {
         case .splash:    return splashServeArguments
         case .mlx:       return mlx.serveArguments
         case .mfluxible: return mfluxible.serveArguments
+        case .vmlx:      return vmlx.serveArguments
         }
     }
 
@@ -3085,6 +3250,12 @@ enum Service {
         invalidateCachesIfEngineChanged(engine)
         if installedQueried[engine] == true { return installedCache[engine] }
         installedQueried[engine] = true
+        // vmlx 没有 --version（实测 rc=2）：版本号只能从 uv tool 的 dist-info 目录名解析。
+        // 必须在 run 之前 early-return —— 跑裸 vmlx 得 rc=1，进不了下面按 status==0 分发的 switch。
+        if engine == .vmlx {
+            installedCache[engine] = vmlxInstalledVersion()
+            return installedCache[engine]
+        }
         let r = run(s.bin, engine.versionArguments)
         let raw = (r.out + r.err).trimmingCharacters(in: .whitespacesAndNewlines)
         if r.status == 0 {
@@ -3113,12 +3284,37 @@ enum Service {
                         installedCache[engine] = String(t[1]); break
                     }
                 }
+            case .vmlx:
+                break   // 不可达（上面已 early-return）；穷尽性需要
             }
         }
         return installedCache[engine]
     }
 
     static func installedVersion() -> String? { installedVersion(activeSlot) }
+
+    /// vmlx 的版本号：uv tool / pipx 都把包元数据放在
+    /// `<venv>/lib/python3.X/site-packages/vmlx-<version>.dist-info`，
+    /// 从目录名截取即可，不 spawn 进程（vmlx 没有 --version）。
+    /// 找不到返回 nil → 上层按「未安装」处理，与既有引擎一致。
+    private static func vmlxInstalledVersion() -> String? {
+        let roots = [homeURL().path + "/.local/share/uv/tools/vmlx/lib",
+                     homeURL().path + "/.local/pipx/venvs/vmlx/lib"]
+        let fm = FileManager.default
+        for root in roots {
+            guard let pyDirs = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for pyDir in pyDirs {
+                let sp = (root as NSString)
+                    .appendingPathComponent((pyDir as NSString).appendingPathComponent("site-packages"))
+                guard let entries = try? fm.contentsOfDirectory(atPath: sp) else { continue }
+                for e in entries where e.hasPrefix("vmlx-") && e.hasSuffix(".dist-info") {
+                    let v = e.dropFirst("vmlx-".count).dropLast(".dist-info".count)
+                    if !v.isEmpty { return String(v) }
+                }
+            }
+        }
+        return nil
+    }
 
     // MARK: 引擎能力探测
 
@@ -3132,6 +3328,7 @@ enum Service {
         case .splash:    bin = kSplashBin
         case .mlx:       bin = kMlxBin
         case .mfluxible: bin = kMfluxibleBin
+        case .vmlx:      bin = kVmlxBin
         }
         let link = (try? FileManager.default.destinationOfSymbolicLink(atPath: bin)) ?? bin
         let resolved = URL(fileURLWithPath: bin).resolvingSymlinksInPath().path
@@ -3435,6 +3632,10 @@ enum Service {
             // uvicorn 收 SIGTERM 即优雅退出，没有 LLM 那种 SSD 落盘窗口；
             // 给 8s 短窗口足够（生成中的请求会被中断，图像引擎无状态可落盘）
             return 8.0
+        case .vmlx:
+            // uvicorn/FastAPI 收 SIGTERM 优雅退出；比 mfluxible 的 8s 稍长，
+            // 给 vMLX 的 SSD block cache 一点落盘窗口
+            return 12.0
         case .mlx:
             // 非负整数才采纳（"0" 合法 = 引擎不落盘，立即退）；非法值退回默认 45
             if let raw = cfg?.mlx.shutdownPersistSecs, !raw.isEmpty, let n = Int(raw), n >= 0 {
@@ -4513,6 +4714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 case .splash:    settingsItems += splashSettingsItems()
                 case .mlx:       settingsItems += mlxSettingsItems()
                 case .mfluxible: settingsItems += mlxSettingsItems()   // 兜底：Chat 不会是图像引擎
+                case .vmlx:      settingsItems += vmlxSettingsItems()
                 }
                 out.append(submenuItem("Settings", items: settingsItems))
             }
@@ -5104,6 +5306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 图像引擎没有本地模型包路径（按需下载到 HF 缓存）；返回空串 → modelCaps fail-open，
         // 且 mfluxible 菜单本来就不走模型部件门控
         case .mfluxible: return ""
+        // vMLX 同理：模型在 HF 缓存，v1 不做快照路径解析（fail-open，modelCaps 按文本模型处理）
+        case .vmlx: return ""
         }
     }
 
@@ -5113,6 +5317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .splash:    return cfg.model
         case .mlx:       return cfg.mlx.model
         case .mfluxible: return cfg.mfluxible.model
+        case .vmlx:      return cfg.vmlx.model
         }
     }
 
@@ -5121,6 +5326,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .splash:    cfg.model = m
         case .mlx:       cfg.mlx.model = m
         case .mfluxible: cfg.mfluxible.model = m
+        case .vmlx:      cfg.vmlx.model = m
         }
         cfg.save()
         invalidateModelList()
@@ -5195,6 +5401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case .mlx:       label = "Custom model (org/repo or path)…"
         case .splash:    label = "Custom owner/repo…"
         case .mfluxible: label = "Custom model key…"
+        case .vmlx:      label = "Custom model (org/repo or path)…"
         }
         let custom = NSMenuItem(title: label, action: customSel, keyEquivalent: "")
         custom.target = self
@@ -5617,6 +5824,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// mfluxible 配置全走环境变量，没有 serve flag 可探测，也不受 LLM 的 kGatedParams 门控。
     /// 换 model/quantize/lora 任一项都会触发 askRestart —— 因为 LoRA 是启动时 bake 进模型的，
     /// 每个组合独立量化缓存，不重启不生效。port/output dir 改动同样需重启（进程启动时才读）。
+    /// vMLX 引擎的参数菜单。
+    ///
+    /// 只暴露常用旋钮，全部用固定档位（choiceItems/boolItems）—— 自由文本入口要
+    /// 在 pickCustom 里逐 tag 校验，v1 不做；非常规值手改 config.json 仍然生效
+    /// （与 Splash 隐藏项同一纪律：隐藏 ≠ 删字段）。
+    /// 刻意不列的项：--speculative-model / --num-draft-tokens（默认包自带原生 MTP，不需要）、
+    /// --disable-native-mtp（逃生门，手改配置）、--tool-call-parser / --reasoning-parser
+    /// （引擎 auto 已按模型判定）、--default-top-p / --default-top-k（隐藏项）。
+    private func vmlxSettingsItems() -> [NSMenuItem] {
+        var items: [NSMenuItem] = []
+        items.append(disabled("Changes apply on restart"))
+        items.append(.separator())
+
+        items += section("Serving", first: true, [
+            submenuItem("Port  --port", items: choiceItems(
+                current: cfg.vmlx.port,
+                options: [("18000", "18000 (vMLX default)"), ("18001", "18001"), ("18080", "18080")],
+                customLabel: "", tag: kTagVmlxPort, custom: false)),
+            submenuItem("Host  --host", items: choiceItems(
+                current: cfg.vmlx.host,
+                options: [("127.0.0.1", "127.0.0.1 (this Mac only)"),
+                          ("0.0.0.0", "0.0.0.0 (LAN — pair with API key)")],
+                customLabel: "", tag: kTagVmlxHost, custom: false)),
+            submenuItem("Max concurrent  --max-num-seqs", items: choiceItems(
+                current: cfg.vmlx.maxNumSeqs,
+                options: [("", "Engine default"), ("1", "1"), ("2", "2"),
+                          ("4", "4"), ("8", "8"), ("16", "16")],
+                customLabel: "", tag: kTagVmlxMaxNumSeqs, custom: false)),
+        ])
+
+        items += section("Decoding", [
+            submenuItem("Continuous batching  --continuous-batching", items: boolItems(
+                on: cfg.vmlx.continuousBatching,
+                onLabel: "On (recommended — throughput)", offLabel: "Off",
+                tag: kTagVmlxContinuousBatch)),
+            submenuItem("Prefix cache  --enable-prefix-cache", items: boolItems(
+                on: cfg.vmlx.enablePrefixCache,
+                onLabel: "On", offLabel: "Off (default)",
+                tag: kTagVmlxPrefixCache)),
+            submenuItem("Thinking  --default-enable-thinking", items: choiceItems(
+                current: cfg.vmlx.defaultEnableThinking,
+                options: [("", "Model default (this pack: on)"), ("true", "On"), ("false", "Off")],
+                customLabel: "", tag: kTagVmlxEnableThinking, custom: false)),
+            submenuItem("Temperature  --default-temperature", items: choiceItems(
+                current: cfg.vmlx.defaultTemperature,
+                options: [("", "Package preset (coding 0.6 / general 1.0)"),
+                          ("0.6", "0.6 (coding)"), ("0.7", "0.7"), ("1.0", "1.0 (general)")],
+                customLabel: "", tag: kTagVmlxTemperature, custom: false)),
+        ])
+
+        items += section("Diagnostics", [
+            submenuItem("Log level  --log-level", items: choiceItems(
+                current: cfg.vmlx.logLevel,
+                options: [("", "Engine default"), ("DEBUG", "DEBUG"), ("INFO", "INFO"),
+                          ("WARNING", "WARNING"), ("ERROR", "ERROR")],
+                customLabel: "", tag: kTagVmlxLogLevel, custom: false)),
+        ])
+        return items
+    }
+
     private func mfluxibleSettingsItems() -> [NSMenuItem] {
         var items: [NSMenuItem] = []
         // 顶部一行说明：这些改动都需重启才生效，且首次换模型会触发下载/量化（可能很久）
@@ -5868,14 +6135,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 恰恰是它能直接选。
     // MARK: 引擎切换
 
-    /// Chat 页签的引擎清单：**只列 Splash 与 MLX Serve**。
+    /// Chat 页签的引擎清单：**Splash、MLX Serve 与 vMLX 三个**。
     ///
     /// mfluxible 归 Image 页签独占，不在这里出现 —— 否则用户会选到一个
     /// `chatEngine` 根本不接受的值（slot() 只会把它兜底成 mlx），表现为"点了没反应"。
     /// 勾号按 `cfg.chatEngine` 打（真值），不读 activeEngine：Image 页签激活时
-    /// activeEngine 是 mfluxible，读它会让 Chat 子菜单里两项都不打勾。
+    /// activeEngine 是 mfluxible，读它会让 Chat 子菜单里三项都不打勾。
     private func engineItems() -> [NSMenuItem] {
-        [Engine.splash, Engine.mlx].map { e in
+        [Engine.splash, Engine.mlx, Engine.vmlx].map { e in
             let it = NSMenuItem(title: e.displayName, action: #selector(pickEngine(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = e.rawValue
@@ -5968,6 +6235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 图像引擎与两个 LLM 引擎同一原则：只列本机已下载的。
         // 探测在后台 tick 里做（要 spawn python），这里只读缓存，绝不阻塞主线程。
         case .mfluxible: list = mfluxibleInstalledModels().map { ModelEntry(name: $0, kind: .image) }
+        // vMLX 与 splash 同样从 HF 缓存解析 org/repo，语义正确
+        case .vmlx:   list = splashInstalledModels().map { ModelEntry(name: $0, kind: .chat) }
         }
         modelListCache[key] = (Date(), list)
         return list
@@ -6425,6 +6694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             case .mlx:       m = "Model directory path, or org/repo from the model library"
             case .splash:    m = "Hugging Face repository, in owner/repo form"
             case .mfluxible: m = "Built-in model key (e.g. qwen-image-2.1); downloaded on first start"
+            case .vmlx:      m = "Hugging Face repository in owner/repo form, or a local directory path"
             }
             return (m, currentModel)
         }
@@ -6523,6 +6793,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 直接存原文即可；自由文本入口的校验在 pickCustom 做（见 mlxLimitSpec）
         case kTagMfluxCacheLimit: cfg.mfluxible.mlxCacheLimitMB = v
         case kTagMfluxWiredLimit: cfg.mfluxible.mlxWiredLimitMB = v
+        // ── vMLX（写入 cfg.vmlx，与上面两套完全隔离）
+        case kTagVmlxPort:            cfg.vmlx.port = v
+        case kTagVmlxHost:            cfg.vmlx.host = v
+        case kTagVmlxMaxNumSeqs:      cfg.vmlx.maxNumSeqs = v
+        case kTagVmlxContinuousBatch: cfg.vmlx.continuousBatching = (v == "on")
+        case kTagVmlxPrefixCache:     cfg.vmlx.enablePrefixCache = (v == "on")
+        case kTagVmlxEnableThinking:  cfg.vmlx.defaultEnableThinking = v
+        case kTagVmlxTemperature:     cfg.vmlx.defaultTemperature = v
+        case kTagVmlxLogLevel:        cfg.vmlx.logLevel = v
         default: return
         }
         cfg.save()
