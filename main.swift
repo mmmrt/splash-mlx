@@ -880,6 +880,8 @@ private let kTagVmlxPrefixCache      = 120  // --enable-prefix-cache
 private let kTagVmlxEnableThinking   = 121  // --default-enable-thinking
 private let kTagVmlxTemperature      = 122  // --default-temperature
 private let kTagVmlxLogLevel         = 123  // --log-level
+private let kTagVmlxApiKey           = 124  // --api-key（自由文本，经 setVmlxAPIKey 写入）
+private let kTagVmlxSpecModel        = 125  // --speculative-model（自由文本，经 setVmlxSpecModel 写入）
 
 /// mfluxible 的模型清单探测脚本（Python，跑在引擎自带 venv 里）。
 ///
@@ -3066,9 +3068,55 @@ enum Service {
     }
 
     static func recordedPID(_ s: EngineSlot) -> pid_t? {
-        guard let t = try? String(contentsOf: s.pidURL, encoding: .utf8).trimmingCharacters(in: .newlines),
-              let p = pid_t(t) else { return nil }
-        return p
+        guard let pid = recordedEntry(s)?.pid else { return nil }
+        return pid
+    }
+
+    /// pidfile 的完整内容：`pid` + 写入时所属的 `engine`。
+    ///
+    /// **为什么要记引擎**：pidfile 按**页签**命名（`splash-mlx-chat.pid`），而 Chat 页签的
+    /// 引擎是可换的（splash / mlx / vmlx）。用户在 splash@8000 运行时把 Chat 引擎切成 vmlx，
+    /// pidfile 里仍留着 splash 的 pid —— 此时点 Stop，`stop()` 会照着这个 pid 直接
+    /// `kill(-pid)`，**杀掉正在用的 splash 服务**（实测确认的误杀路径）。
+    ///
+    /// 为什么不用"查进程真实可执行路径"来判定：实测 mfluxible 与 vmlx 进程经 venv
+    /// 包装后 `proc_pidpath` 返回的是**同一个** uv cpython（`…/cpython-3.12…/python3.12`），
+    /// 路径里不含引擎名，无法区分。记在 pidfile 里是唯一可靠的来源。
+    ///
+    /// 格式向后兼容：老版本只写了裸 pid，读到没有 `\t` 的内容就视为"引擎未知"，
+    /// **照样信任**（fail-open）—— 不能让升级后的第一次 Stop 变成 no-op，
+    /// 那样老用户的引擎就停不掉了。
+    static func recordedEntry(_ s: EngineSlot) -> (pid: pid_t, engine: Engine?)? {
+        guard let raw = try? String(contentsOf: s.pidURL, encoding: .utf8) else { return nil }
+        let text = raw.trimmingCharacters(in: .newlines)
+        guard !text.isEmpty else { return nil }
+        // 新格式 `12345<TAB>vmlx` / 老格式 `12345`
+        let parts = text.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let p = pid_t(parts[0].trimmingCharacters(in: .whitespaces)) else { return nil }
+        let eng = parts.count > 1 ? Engine(rawValue: String(parts[1])) : nil
+        return (p, eng)
+    }
+
+    /// pidfile 里的进程是否**确实是本 slot 当前引擎的**。
+    ///
+    /// 三种情况：
+    /// 1. 记了引擎且与本 slot 一致 → 信任
+    /// 2. 记了引擎但不一致 → **拒绝**（这是误杀路径本身）
+    /// 3. 老格式（没记引擎）→ 只能靠进程真实路径兜底。老格式只可能来自 vmlx 之前的版本
+    ///    （那时 Chat 引擎只有 splash / mlx），这两者的可执行路径都带自己的名字
+    ///    （`/Cellar/splash/…`、`…/mlx-serve`），能可靠区分；vmlx / mfluxible 经 venv
+    ///    包装后 proc_pidpath 都是同一个 uv cpython，所以**新格式必须记引擎**、不能靠路径。
+    static func pidBelongsToSlot(_ s: EngineSlot) -> Bool {
+        guard let e = recordedEntry(s) else { return false }
+        if let recorded = e.engine {
+            return recorded == s.engine
+        }
+        // 老格式：路径读不到就 fail-open（放行），读得到就按引擎名比对
+        guard let path = executablePath(of: e.pid), !path.isEmpty else { return true }
+        let name = (s.bin as NSString).lastPathComponent
+        guard !name.isEmpty else { return true }
+        return path.contains("/\(name)/") || (path as NSString).lastPathComponent == name
+            || path.contains("/\(name)-")   // 兼容 mlx-serve 这类带后缀的包装名
     }
 
     static var recordedPID: pid_t? { recordedPID(activeSlot) }
@@ -3077,9 +3125,9 @@ enum Service {
         kill(pid, 0) == 0
     }
 
-    /// 本 App 托管中（pid 文件有效且进程存活）
+    /// 本 App 托管中（pid 文件有效、**归属本 slot 引擎**、且进程存活）
     static func managed(_ s: EngineSlot) -> Bool {
-        guard let p = recordedPID(s) else { return false }
+        guard pidBelongsToSlot(s), let p = recordedPID(s) else { return false }
         return isAlive(p)
     }
 
@@ -3089,7 +3137,7 @@ enum Service {
     /// 走 libproc 直接读 proc_bsdinfo.pbi_status，不 spawn /bin/ps —— 外部命令在受限
     /// 执行环境里可能被程序策略拒绝（实测 ps 会 "operation not permitted"），那样会误判成未暂停。
     static func paused(_ s: EngineSlot) -> Bool {
-        guard let p = recordedPID(s), isAlive(p) else { return false }
+        guard pidBelongsToSlot(s), let p = recordedPID(s), isAlive(p) else { return false }
         var info = proc_bsdinfo()
         let n = proc_pidinfo(p, kProcPidTBSDInfo, 0,
                              &info, Int32(MemoryLayout<proc_bsdinfo>.stride))
@@ -3105,7 +3153,8 @@ enum Service {
 
     /// 暂停：向整个进程组发 SIGSTOP（进程冻结，显存/内存仍占用，但不再吃 CPU）
     static func pause(_ s: EngineSlot) -> String {
-        guard let p = recordedPID(s), isAlive(p) else { return "no managed process to pause" }
+        guard pidBelongsToSlot(s), let p = recordedPID(s), isAlive(p)
+        else { return "no managed process to pause" }
         if paused(s) { return "already paused" }
         kill(-p, SIGSTOP)
         kill(p, SIGSTOP)
@@ -3116,7 +3165,8 @@ enum Service {
 
     /// 继续：SIGCONT
     static func resume(_ s: EngineSlot) -> String {
-        guard let p = recordedPID(s), isAlive(p) else { return "no managed process to resume" }
+        guard pidBelongsToSlot(s), let p = recordedPID(s), isAlive(p)
+        else { return "no managed process to resume" }
         kill(-p, SIGCONT)
         kill(p, SIGCONT)
         return "resumed pid=\(p)"
@@ -3145,7 +3195,9 @@ enum Service {
     /// 所以可以安全地从后台队列调用（`refresh()` 要一次探两个 slot）。
     static func runningVersion(_ s: EngineSlot) -> String? {
         invalidateCachesIfEngineChanged(s.engine)
-        guard let pid = recordedPID(s), isAlive(pid) else { return nil }
+        // 归属校验：pidfile 里若是另一个引擎的 pid（切换引擎后遗留），它的版本号
+        // 不是本引擎的 —— 不校验就会显示 "vMLX running 1.7.2"（实为 splash 的版本）。
+        guard pidBelongsToSlot(s), let pid = recordedPID(s), isAlive(pid) else { return nil }
         if let cached = versionCache[pid] { return cached }
         let r = run("/usr/sbin/lsof", ["-p", String(pid), "-a", "-d", "txt", "-Fn"])
         var found: String?
@@ -3599,7 +3651,7 @@ enum Service {
         // pidfile 按 slot 隔离：Chat 与 Image 各写各的文件。若仍共用一个，
         // 启动第二个引擎会把第一个的 pid 覆盖掉，那个进程就成了「菜单看不见、
         // 却仍抱着几十 GB 内存和端口」的孤儿。
-        try? String(pid).write(to: s.pidURL, atomically: true, encoding: .utf8)
+        try? "\(pid)\t\(s.engine.rawValue)".write(to: s.pidURL, atomically: true, encoding: .utf8)
         // 有被忽略的非法值时，把原因也带回给调用方（CLI 直接打印、App 打印到控制台），
         // 否则用户只看到服务起来了，不会知道自己填的数没生效。合法配置下输出与以前逐字节一致。
         if activeEngine == .mfluxible, !cfg.mfluxible.rejectedMlxLimits.isEmpty {
@@ -3692,7 +3744,10 @@ enum Service {
     /// 重新加载是几十秒级，误杀一次就毁掉整轮对话。
     static func stop(cfg: Config? = nil, _ s: EngineSlot) -> String {
         var killed: [pid_t] = []
-        if let pid = recordedPID(s) {
+        // 归属校验：pidfile 若记的是**另一个引擎**的 pid（用户切换 Chat 引擎后遗留），
+        // 绝不能照着杀 —— 那会把正在服务另一侧/另一个引擎的进程干掉。
+        // 判定不过就当作"没有托管进程"，让下面的端口清理按 s.port 走（那才是本 slot 的）。
+        if pidBelongsToSlot(s), let pid = recordedPID(s) {
             kill(-pid, SIGTERM)          // 整组：server.py + serve-native engine
             kill(pid, SIGTERM)
             killed.append(pid)
@@ -4518,7 +4573,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// 单个 slot 的忙判定。CPU 基线按页签各存一份（两个进程的 CPU 时间互不相干）。
     private func slotBusy(_ tab: Tab, _ s: EngineSlot, now: Date) -> Bool {
-        guard let pid = Service.recordedPID(s), Service.isAlive(pid), let nanos = cpuNanos(of: pid) else {
+        guard Service.pidBelongsToSlot(s),
+              let pid = Service.recordedPID(s), Service.isAlive(pid), let nanos = cpuNanos(of: pid) else {
             lastEngineCPU[tab] = nil
             return status(of: tab).reqRunning > 0
         }
@@ -5847,6 +5903,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 options: [("127.0.0.1", "127.0.0.1 (this Mac only)"),
                           ("0.0.0.0", "0.0.0.0 (LAN — pair with API key)")],
                 customLabel: "", tag: kTagVmlxHost, custom: false)),
+            // API Key 走"当前值 + Set/Clear"两段式（与 splash 的 apiKeyItems 同风格），
+            // 不用 choiceItems：密钥是自由文本，档位化没有意义，还会把明文列进菜单。
+            submenuItem("API Key  --api-key", items: vmlxApiKeyItems()),
             submenuItem("Max concurrent  --max-num-seqs", items: choiceItems(
                 current: cfg.vmlx.maxNumSeqs,
                 options: [("", "Engine default"), ("1", "1"), ("2", "2"),
@@ -5863,6 +5922,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 on: cfg.vmlx.enablePrefixCache,
                 onLabel: "On", offLabel: "Off (default)",
                 tag: kTagVmlxPrefixCache)),
+            // 本默认包自带原生 MTP 头，外部草稿模型是可选项；路径是长自由文本，
+            // 同样用 Set/Clear 两段式而不是 Custom… 档位。
+            submenuItem("Speculative model  --speculative-model", items: vmlxSpecModelItems()),
             submenuItem("Thinking  --default-enable-thinking", items: choiceItems(
                 current: cfg.vmlx.defaultEnableThinking,
                 options: [("", "Model default (this pack: on)"), ("true", "On"), ("false", "Off")],
@@ -5882,6 +5944,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 customLabel: "", tag: kTagVmlxLogLevel, custom: false)),
         ])
         return items
+    }
+
+    /// vMLX 的 API Key 子菜单。与 splash 的 apiKeyItems() 同风格（当前值 + Set/Clear），
+    /// 但绑的是 cfg.vmlx.apiKey —— 两个引擎的密钥互不覆盖。
+    /// 只显示长度不显示明文：菜单会被截图、也会进 --dump-menu 的输出。
+    private func vmlxApiKeyItems() -> [NSMenuItem] {
+        let cur = cfg.vmlx.apiKey.isEmpty ? "not set (no auth)"
+                                          : "set (\(cfg.vmlx.apiKey.count) chars)"
+        let items = [disabled("Current: \(cur)"), .separator()]
+        let set = NSMenuItem(title: "Set / change…", action: #selector(setVmlxAPIKey), keyEquivalent: "")
+        set.target = self
+        set.tag = kTagVmlxApiKey
+        let clear = NSMenuItem(title: "Clear", action: #selector(clearVmlxAPIKey), keyEquivalent: "")
+        clear.target = self
+        clear.tag = kTagVmlxApiKey
+        clear.isEnabled = !cfg.vmlx.apiKey.isEmpty
+        return items + [set, clear]
+    }
+
+    /// vMLX 的 --speculative-model 子菜单。草稿模型是绝对路径或 org/repo，
+    /// 无法枚举成档位，所以同样走 Set/Clear。
+    private func vmlxSpecModelItems() -> [NSMenuItem] {
+        let cur = cfg.vmlx.speculativeModel.isEmpty ? "not set (native MTP head used)"
+                                                    : cfg.vmlx.speculativeModel
+        let items = [disabled("Current: \(cur)"), .separator()]
+        let set = NSMenuItem(title: "Set / change…", action: #selector(setVmlxSpecModel), keyEquivalent: "")
+        set.target = self
+        set.tag = kTagVmlxSpecModel
+        let clear = NSMenuItem(title: "Clear (use native MTP)", action: #selector(clearVmlxSpecModel), keyEquivalent: "")
+        clear.target = self
+        clear.tag = kTagVmlxSpecModel
+        clear.isEnabled = !cfg.vmlx.speculativeModel.isEmpty
+        return items + [set, clear]
     }
 
     private func mfluxibleSettingsItems() -> [NSMenuItem] {
@@ -6796,6 +6891,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // ── vMLX（写入 cfg.vmlx，与上面两套完全隔离）
         case kTagVmlxPort:            cfg.vmlx.port = v
         case kTagVmlxHost:            cfg.vmlx.host = v
+        // 自由文本（API Key / 草稿模型路径）：菜单里只有 "Set / change…" 与 "Clear" 两个
+        // 入口，实际值由 askString 在 setVmlx* 里写，action 直接指向 self，**不经过 pickValue**。
+        // 这两个 case 是防御性映射（当前不可达）：保留它们，将来若有人把 tag 挂到
+        // pickValue 上也不会静默丢值（default 分支是 `return`，无声无息）。
+        case kTagVmlxApiKey:          cfg.vmlx.apiKey = v
+        case kTagVmlxSpecModel:       cfg.vmlx.speculativeModel = v
         case kTagVmlxMaxNumSeqs:      cfg.vmlx.maxNumSeqs = v
         case kTagVmlxContinuousBatch: cfg.vmlx.continuousBatching = (v == "on")
         case kTagVmlxPrefixCache:     cfg.vmlx.enablePrefixCache = (v == "on")
@@ -7104,6 +7205,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func clearAPIKey() { cfg.apiKey = ""; cfg.save(); askRestart("API key cleared", tab: .chat) }
 
+    // ── vMLX 的自由文本项（API Key / 草稿模型）。与上面 splash 的两个 action 平行，
+    //    各自写各自的配置字段，互不影响。
+    @objc func setVmlxAPIKey() {
+        guard let v = askString(title: "vMLX API Key",
+                                message: "Leave empty for no auth. When set, clients must send Authorization: Bearer <key>",
+                                defaultValue: cfg.vmlx.apiKey) else { return }
+        cfg.vmlx.apiKey = v; cfg.save(); askRestart("vMLX API key updated", tab: .chat)
+    }
+
+    @objc func clearVmlxAPIKey() {
+        cfg.vmlx.apiKey = ""; cfg.save(); askRestart("vMLX API key cleared", tab: .chat)
+    }
+
+    @objc func setVmlxSpecModel() {
+        guard let v = askString(title: "Speculative model",
+                                message: "Absolute path or org/repo of a draft model. Leave empty to keep using the pack's native MTP head.",
+                                defaultValue: cfg.vmlx.speculativeModel) else { return }
+        cfg.vmlx.speculativeModel = v; cfg.save(); askRestart("vMLX speculative model updated", tab: .chat)
+    }
+
+    @objc func clearVmlxSpecModel() {
+        cfg.vmlx.speculativeModel = ""; cfg.save()
+        askRestart("vMLX speculative model cleared (native MTP)", tab: .chat)
+    }
+
     @objc func setHost() {
         guard let v = askString(title: "Allowed host",
                                 message: "LAN IP of this Mac (e.g. 192.168.1.20) so other devices can reach it",
@@ -7403,7 +7529,16 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
     print("model:     \(s.model(in: cfg))")
     print("port:      \(s.port)")
     print("pidfile:   \(s.pidURL.path)")
-    print("pid:       \(Service.recordedPID(s).map(String.init) ?? "none")")
+    // pid 归属：切换 Chat 引擎后 pidfile 可能还记着上一个引擎的 pid。直接印数字会误导
+    // （实测出现过「engine 写着 vMLX、pid 却是 splash 的 52012」），所以显式标注来源。
+    if let e = Service.recordedEntry(s) {
+        // 归属本引擎时不加后缀；记着别家引擎时明确标出，避免用户以为那是自己的进程
+        let tag = e.engine.map { $0 == s.engine ? "" : " ← stale, belongs to \($0.displayName)" }
+                  ?? " (legacy, engine unrecorded)"
+        print("pid:       \(e.pid)\(tag)")
+    } else {
+        print("pid:       none")
+    }
     // 启动参数必须在该 slot 的上下文里拼：cfg.serveArguments 是冻结区，
     // 函数体 `switch engine` 读的是全局镜像，切过去才能拿到正确那一侧的 argv
     let args = Service.withSlotContext(s, cfg) { cfg.serveArguments }
@@ -7415,6 +7550,10 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
               : (st.up ? (Service.managed(s) ? "running (managed)" : "running (external)") : "stopped")
     print("state:     \(state)")
     print("managed:   \(Service.managed(s) ? "pid \(Service.recordedPID(s)!)" : "none")")
+    if !Service.pidBelongsToSlot(s), let e = Service.recordedEntry(s) {
+        print("note:      pidfile holds pid \(e.pid) from a different engine — ignored "
+              + "(Stop/Restart will not touch it; switch back to that engine to manage it)")
+    }
     print("http:      \(st.up ? "ok" : "no response")")
     if st.up {
         if s.engine == .mfluxible {
