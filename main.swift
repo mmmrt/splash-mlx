@@ -2407,17 +2407,23 @@ struct VmlxConfig: Codable {
     /// --disable-native-mtp：关掉原生 MTP。
     ///
     /// 🔴 **默认 true 是刻意的，不要改回 false**。真机实测本默认包在 vmlx 1.6.87 下：
-    ///   - 默认（自动识别为 MLLM）→ `ValueError: Received 2304 parameters not in model`，exit=3
-    ///   - 只加 --text-only      → `ValueError: Received 1536 parameters not in model`，exit=3
-    ///   - --text-only + 本项     → 12s 就绪，400tok 生成 102.2 tok/s
+    ///   - 默认（MTP on + 自动识别 MLLM）→ `ValueError: Received 2304 parameters not in model`，exit=3
+    ///   - 只加 --text-only（MTP 仍 on）  → `ValueError: Received 1536 parameters not in model`，exit=3
+    ///   - 只加本项（MTP off，MLLM 保留） → ✅ 12s 就绪，**视觉可用**
+    ///   - 本项 + --text-only            → ✅ 就绪，纯文本
     /// 根因在 vmlx 内部 `patches/mlx_vlm_mtp/qwen35_vl.py` 的 drop_mtp_weights 判定：
     /// MTP 一开就不丢 MTP 权重，但模型没建出 mtp head，strict load_weights 直接抛。
-    /// 换用别的模型包时若该包 MTP 正常，可在菜单里单独关掉本项。
+    /// 包自身也声明 `jang_config.mtp.runtime_available = false`，即这个 MTP 头在
+    /// vmlx 侧本来就不可用 —— 代价是拿不到厂商标称的 1.239x（31.15→38.58 tok/s）。
     var disableNativeMtp: Bool = true
     /// --text-only：强制按纯文本加载，绕开 MLLM 路径。
-    /// 与 disableNativeMtp **必须成对**（单独开本项仍会崩，见上）。
-    /// 本默认包虽带视觉塔，但 chat 场景按纯文本加载才稳定；需要看图时可在菜单关掉。
-    var textOnly: Bool = true
+    ///
+    /// **默认 false（保留视觉）**。早期曾误判为「必须与 disableNativeMtp 成对」，
+    /// 实测推翻：单独的 `--text-only` 才是崩的那个组合（MTP 仍开时 1536 params），
+    /// 而只关 MTP 就能同时拿到「能启动 + 视觉可用」。
+    /// 打开本项换来的是省掉视觉塔（实测 media prefill 峰值约 3.5 GB），
+    /// 代价是**彻底失去图片/视频输入能力** —— 除非明确只做纯文本，否则别开。
+    var textOnly: Bool = false
     /// --tool-call-parser（auto/qwen3/inkling/...）。留空 = 引擎 auto
     var toolCallParser: String = ""
     /// --reasoning-parser（auto/qwen3/...）。留空 = 引擎 auto
@@ -2528,7 +2534,8 @@ struct VmlxConfig: Codable {
         if enablePrefixCache              { a += ["--enable-prefix-cache"] }
         if !speculativeModel.isEmpty      { a += ["--speculative-model", speculativeModel] }
         if !numDraftTokens.isEmpty        { a += ["--num-draft-tokens", numDraftTokens] }
-        // 这两项必须成对下发：本默认包单开 --text-only 仍会 exit=3（见字段注释）
+        // --disable-native-mtp 是本包的生死项（MTP on 时加载即崩，见字段注释）。
+        // --text-only 是可选的内存开关，会把视觉一起关掉，默认不下发。
         if disableNativeMtp               { a += ["--disable-native-mtp"] }
         if textOnly                       { a += ["--text-only"] }
         // 实测最优默认值（内存/缓存/上下文）
@@ -6013,18 +6020,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 customLabel: "", tag: kTagVmlxMaxNumSeqs, custom: false)),
         ])
 
-        // 这一组是**生死项**：两项必须成对，单开 Text-only 会让本默认包 exit=3。
-        // 菜单没法挂长文本，所以第一行用小字说明，避免用户照着单开一项把自己搞崩。
-        items += section("Loading (this pack needs both)", [
-            submenuItem("Text only  --text-only", items: boolItems(
-                on: cfg.vmlx.textOnly,
-                onLabel: "On (required by this pack)", offLabel: "Off (multimodal path)",
-                tag: kTagVmlxTextOnly)),
+        // 这一组是**生死项**：MTP 必须关，否则本包加载即崩（2304/1536 params not in model）。
+        // Text only 是可选的省内存开关，但会牺牲视觉 —— 所以默认关，并在菜单里说清代价。
+        items += section("Loading", [
             submenuItem("Disable native MTP  --disable-native-mtp", items: boolItems(
                 on: cfg.vmlx.disableNativeMtp,
-                onLabel: "On (required by this pack)", offLabel: "Off (use MTP head)",
+                onLabel: "On (required — this pack crashes with MTP on)", offLabel: "Off (use MTP head)",
                 tag: kTagVmlxDisableNativeMtp)),
-            disabled("Both must be On for Ornith JANG_4M — one alone fails at startup"),
+            submenuItem("Text only  --text-only", items: boolItems(
+                on: cfg.vmlx.textOnly,
+                onLabel: "On (saves ~3.5 GB, DISABLES image/video input)", offLabel: "Off (vision works)",
+                tag: kTagVmlxTextOnly)),
+            disabled("Keep MTP off. Text only is optional — it trades vision for memory."),
         ])
 
         items += section("Memory & cache", [
