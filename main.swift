@@ -2396,8 +2396,12 @@ struct VmlxConfig: Codable {
     var maxNumSeqs: String = ""
     /// --continuous-batching：vMLX 的核心优势（实测同规模包 118.6 tok/s）。默认开
     var continuousBatching: Bool = true
-    /// --enable-prefix-cache：SSD/内存前缀缓存（block disk cache 默认已开）
-    var enablePrefixCache: Bool = false
+    /// --enable-prefix-cache：提示前缀的 KV 复用。**引擎默认就是开的**
+    /// （help 原文 "default: enabled"），所以这里默认 true，且关闭时必须显式下发
+    /// `--disable-prefix-cache` —— 早期实现只在 true 时加 `--enable-prefix-cache`、
+    /// false 时什么都不加，结果两个档位都是「开」，菜单形同虚设（health 实测
+    /// `native_cache.prefix: true` 而配置里是 false）。
+    var enablePrefixCache: Bool = true
     /// --speculative-model：外部草稿模型路径。留空 = 不传
     /// （本默认包自带原生 MTP 头，不需要外部草稿模型）
     /// **已摘出菜单**：与包内置 MTP 抢通道，字段保留（手改 config.json 仍生效）。
@@ -2455,8 +2459,12 @@ struct VmlxConfig: Codable {
     /// --kv-cache-quantization：KV 量化档位（none/q4/q8）。实测 q8 下
     /// `{enabled:true, mode:"live", bits:8, group_size:64}`，约省一半 KV 内存且无减速。
     var kvCacheQuantization: String = "q8"
-    /// --use-paged-cache：分页缓存。默认关（block disk cache 已覆盖常见场景）
-    var usePagedCache: Bool = false
+    /// --use-paged-cache：把分页（block）KV 条目留在 Apple 统一内存里。
+    /// 默认 true —— 本机 128 GB、模型仅 ~20 GB，实测开着 idle 只多 0.4 GB
+    /// （19.6 → 20.0 GB），换来 prefix 复用不必从 SSD 回读。
+    /// 关掉则进入 `block_disk_only` 模式（`ram_mirror_policy: disk_only`），
+    /// KV 载荷按需从 SSD 临时恢复，省内存但多一次磁盘往返。
+    var usePagedCache: Bool = true
     /// --block-disk-cache-max-gb：块级磁盘缓存上限（GB）
     var blockDiskCacheMaxGb: String = "64"
     /// --max-tokens：单次回复上限。留空 = 引擎默认（4096 base / 16384 reasoning）
@@ -2531,7 +2539,9 @@ struct VmlxConfig: Codable {
         if !apiKey.isEmpty                { a += ["--api-key", apiKey] }
         if !maxNumSeqs.isEmpty            { a += ["--max-num-seqs", maxNumSeqs] }
         if continuousBatching             { a += ["--continuous-batching"] }
-        if enablePrefixCache              { a += ["--enable-prefix-cache"] }
+        // 引擎默认已开，所以「关」必须显式下发 --disable-prefix-cache，
+        // 否则 false 档位不传任何 flag，实际仍是开着的（早期 bug）
+        a += [enablePrefixCache ? "--enable-prefix-cache" : "--disable-prefix-cache"]
         if !speculativeModel.isEmpty      { a += ["--speculative-model", speculativeModel] }
         if !numDraftTokens.isEmpty        { a += ["--num-draft-tokens", numDraftTokens] }
         // --disable-native-mtp 是本包的生死项（MTP on 时加载即崩，见字段注释）。
@@ -2542,7 +2552,8 @@ struct VmlxConfig: Codable {
         if !cacheMemoryMb.isEmpty         { a += ["--cache-memory-mb", cacheMemoryMb] }
         if !ssmStateCacheSize.isEmpty     { a += ["--ssm-state-cache-size", ssmStateCacheSize] }
         if !kvCacheQuantization.isEmpty   { a += ["--kv-cache-quantization", kvCacheQuantization] }
-        if usePagedCache                  { a += ["--use-paged-cache"] }
+        // 显式两态下发，不依赖引擎默认值（默认是关，但别把语义押在默认上）
+        a += [usePagedCache ? "--use-paged-cache" : "--no-paged-cache"]
         if !blockDiskCacheMaxGb.isEmpty   { a += ["--block-disk-cache-max-gb", blockDiskCacheMaxGb] }
         if !maxTokens.isEmpty             { a += ["--max-tokens", maxTokens] }
         if !maxPromptTokens.isEmpty       { a += ["--max-prompt-tokens", maxPromptTokens] }
@@ -6060,7 +6071,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 customLabel: "", tag: kTagVmlxBlockDiskMaxGb, custom: false)),
             submenuItem("Paged cache  --use-paged-cache", items: boolItems(
                 on: cfg.vmlx.usePagedCache,
-                onLabel: "On", offLabel: "Off (default — block disk cache covers it)",
+                onLabel: "On (KV blocks stay in RAM — faster prefix reuse)",
+                offLabel: "Off (disk-only — restores KV from SSD)",
                 tag: kTagVmlxUsePagedCache)),
         ])
 
@@ -6071,7 +6083,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 tag: kTagVmlxContinuousBatch)),
             submenuItem("Prefix cache  --enable-prefix-cache", items: boolItems(
                 on: cfg.vmlx.enablePrefixCache,
-                onLabel: "On", offLabel: "Off (default)",
+                onLabel: "On (engine default — KV reuse for repeated prefixes)",
+                offLabel: "Off (--disable-prefix-cache)",
                 tag: kTagVmlxPrefixCache)),
             submenuItem("Max output tokens  --max-tokens", items: choiceItems(
                 current: cfg.vmlx.maxTokens,
