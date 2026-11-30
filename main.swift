@@ -881,7 +881,19 @@ private let kTagVmlxEnableThinking   = 121  // --default-enable-thinking
 private let kTagVmlxTemperature      = 122  // --default-temperature
 private let kTagVmlxLogLevel         = 123  // --log-level
 private let kTagVmlxApiKey           = 124  // --api-key（自由文本，经 setVmlxAPIKey 写入）
-private let kTagVmlxSpecModel        = 125  // --speculative-model（自由文本，经 setVmlxSpecModel 写入）
+private let kTagVmlxSpecModel        = 125  // --speculative-model（自由文本，经 setVmlxSpecModel 写入；已摘出菜单）
+// 以下 9 项为「实测最优默认值」旋钮。默认值全部来自对 Ornith JANG_4M 的真机冒烟
+// （12s 就绪 / 400tok 生成 102.2 tok/s / ssm_companion_l2=true），不是照抄引擎文档。
+private let kTagVmlxTextOnly         = 126  // --text-only（默认开，见下方组合说明）
+private let kTagVmlxDisableNativeMtp = 127  // --disable-native-mtp（默认开，见下方组合说明）
+private let kTagVmlxCacheMemoryMb    = 128  // --cache-memory-mb
+private let kTagVmlxSsmStateCacheSize = 129 // --ssm-state-cache-size
+private let kTagVmlxKvQuant          = 130  // --kv-cache-quantization
+private let kTagVmlxUsePagedCache    = 131  // --use-paged-cache
+private let kTagVmlxBlockDiskMaxGb   = 132  // --block-disk-cache-max-gb
+private let kTagVmlxMaxTokens        = 133  // --max-tokens
+private let kTagVmlxMaxPromptTokens  = 134  // --max-prompt-tokens
+private let kTagVmlxNoJit            = 135  // --no-jit
 
 /// mfluxible 的模型清单探测脚本（Python，跑在引擎自带 venv 里）。
 ///
@@ -1347,9 +1359,21 @@ private var engineModelsDir: URL {
     // 图像引擎的模型权重由引擎按需下载到 HF 缓存（量化副本另在 ~/.cache/mfluxible），
     // 没有自己的模型库目录 —— Open models folder 指向 HF 缓存最有意义
     case .mfluxible: return hfHubDir
-    // vMLX 同样从 HF 缓存解析模型（serve 传的是快照路径），Open models folder 指向这里
-    case .vmlx: return hfHubDir
+    // vMLX 解析模型时读 HF 缓存（见 VmlxConfig.resolvedModelArg），但「打开模型文件夹」
+    // 要展示的是**整个模型库**：用户要求这里就是 ~/Models 根，与 mlx 页签同一处。
+    // 两件事分离：hfHubDir 是缓存布局根（含 models--*），Models 根是统一模型库
+    //（含 ddalcu/Qwen/incoai 实体包 + hf-hub 缓存子目录）。
+    case .vmlx: return unifiedModelsRoot
     }
+}
+
+/// 统一模型库根。用户要求所有模型（实体包与 HF 缓存布局）都在这里统一管理。
+/// 与 mlxModelsDir 的区别：mlxModelsDir 默认 `~/.mlx-serve/models`（那是**引擎自己**
+/// 的默认目录，本机已软链到 Models，但别处可能不是），这里直接给 Models 根，
+/// 不依赖任何引擎的目录约定。
+private var unifiedModelsRoot: URL {
+    if !activeModelDirOverride.isEmpty { return URL(fileURLWithPath: activeModelDirOverride) }
+    return homeURL().appendingPathComponent("Models")
 }
 
 // ==== MODEL-CAPS-BEGIN ====
@@ -1437,12 +1461,24 @@ func invalidateModelCapsCache() {
 // ==== MODEL-CAPS-END ====
 
 /// Splash 真正把模型包落盘的地方（HF 缓存约定）。
-/// 顺序：HF_HUB_CACHE → $HF_HOME/hub → ~/.cache/huggingface/hub
+/// 顺序：HF_HUB_CACHE → $HF_HOME/hub → ~/Models/hf-hub → ~/.cache/huggingface/hub
+///
+/// 为什么插一层 ~/Models/hf-hub：用户要求所有模型都在 ~/Models 下统一管理。
+/// 该目录是本机把 HF 缓存**整体迁入** Models 后的真实位置（旧路径
+/// ~/.cache/huggingface/hub 保留为指向它的软链，仅作兼容）。
+/// 判定用「存在且是目录」而不是硬编码返回：换机/未迁移的机器上该目录不存在，
+/// 只有兜底分支才是必然可用的路径，直接返回它会拿到一个必然失败的地址。
 private var hfHubDir: URL {
     let env = ProcessInfo.processInfo.environment
     if let h = env["HF_HUB_CACHE"], !h.isEmpty { return URL(fileURLWithPath: h) }
     if let h = env["HF_HOME"], !h.isEmpty {
         return URL(fileURLWithPath: h).appendingPathComponent("hub")
+    }
+    // 统一模型根：HF 缓存布局（models--<owner>--<name>/）放在 Models/hf-hub 下
+    let unified = homeURL().appendingPathComponent("Models/hf-hub")
+    var isDir: ObjCBool = false
+    if FileManager.default.fileExists(atPath: unified.path, isDirectory: &isDir), isDir.boolValue {
+        return unified
     }
     return homeURL().appendingPathComponent(".cache/huggingface/hub")
 }
@@ -2364,20 +2400,35 @@ struct VmlxConfig: Codable {
     var enablePrefixCache: Bool = false
     /// --speculative-model：外部草稿模型路径。留空 = 不传
     /// （本默认包自带原生 MTP 头，不需要外部草稿模型）
+    /// **已摘出菜单**：与包内置 MTP 抢通道，字段保留（手改 config.json 仍生效）。
     var speculativeModel: String = ""
     /// --num-draft-tokens。留空 = 引擎默认
     var numDraftTokens: String = ""
-    /// --disable-native-mtp：关掉原生 MTP（逃生门）
-    var disableNativeMtp: Bool = false
+    /// --disable-native-mtp：关掉原生 MTP。
+    ///
+    /// 🔴 **默认 true 是刻意的，不要改回 false**。真机实测本默认包在 vmlx 1.6.87 下：
+    ///   - 默认（自动识别为 MLLM）→ `ValueError: Received 2304 parameters not in model`，exit=3
+    ///   - 只加 --text-only      → `ValueError: Received 1536 parameters not in model`，exit=3
+    ///   - --text-only + 本项     → 12s 就绪，400tok 生成 102.2 tok/s
+    /// 根因在 vmlx 内部 `patches/mlx_vlm_mtp/qwen35_vl.py` 的 drop_mtp_weights 判定：
+    /// MTP 一开就不丢 MTP 权重，但模型没建出 mtp head，strict load_weights 直接抛。
+    /// 换用别的模型包时若该包 MTP 正常，可在菜单里单独关掉本项。
+    var disableNativeMtp: Bool = true
+    /// --text-only：强制按纯文本加载，绕开 MLLM 路径。
+    /// 与 disableNativeMtp **必须成对**（单独开本项仍会崩，见上）。
+    /// 本默认包虽带视觉塔，但 chat 场景按纯文本加载才稳定；需要看图时可在菜单关掉。
+    var textOnly: Bool = true
     /// --tool-call-parser（auto/qwen3/inkling/...）。留空 = 引擎 auto
     var toolCallParser: String = ""
     /// --reasoning-parser（auto/qwen3/...）。留空 = 引擎 auto
     var reasoningParser: String = ""
     /// --default-enable-thinking（"true"/"false"）。留空 = 引擎/模型默认。
-    /// 本默认包 reasoning 默认开。
+    /// **已摘出菜单**：包内 jang_config.json 已定死 reasoning.default="on"，
+    /// 菜单再暴露就是第二个真值来源。字段保留，手改 config.json 仍生效。
     var defaultEnableThinking: String = ""
     /// --default-temperature。留空 = 不传，用包内 jang_config.json 的预设
     /// （coding 0.6 / general 1.0）
+    /// **已摘出菜单**，理由同上（jang_config.json 已定死，双重真值来源）。
     var defaultTemperature: String = ""
     /// --log-level（DEBUG/INFO/WARNING/ERROR）。留空 = 引擎默认
     var logLevel: String = ""
@@ -2385,6 +2436,30 @@ struct VmlxConfig: Codable {
     /// （与 Splash 隐藏项同一纪律：隐藏 ≠ 删字段，init(from:) 逐字段回退必须保住）
     var defaultTopP: String = ""
     var defaultTopK: String = ""
+
+    // ==== 以下 7 项为「实测最优默认值」，全部来自真机冒烟而非文档照抄 ====
+
+    /// --cache-memory-mb：KV 缓存预算（MB）。**最大杠杆**——引擎默认只按 15% 给，
+    /// 实测 16384 时显存约 19.6 GB（metal 20.56 GB），400tok 生成 102.2 tok/s。
+    var cacheMemoryMb: String = "16384"
+    /// --ssm-state-cache-size：hybrid 模型（30 层 GatedDeltaNet）的 SSM companion
+    /// 缓存条目数。默认 0 = 纯 SSD 模式，prefix cache 命中会白费（KV 命中但 SSM
+    /// 状态缺失，必须全量 re-prefill）。实测 8 条仅约 0.27 GB，`ssm_companion_l2:true`。
+    var ssmStateCacheSize: String = "8"
+    /// --kv-cache-quantization：KV 量化档位（none/q4/q8）。实测 q8 下
+    /// `{enabled:true, mode:"live", bits:8, group_size:64}`，约省一半 KV 内存且无减速。
+    var kvCacheQuantization: String = "q8"
+    /// --use-paged-cache：分页缓存。默认关（block disk cache 已覆盖常见场景）
+    var usePagedCache: Bool = false
+    /// --block-disk-cache-max-gb：块级磁盘缓存上限（GB）
+    var blockDiskCacheMaxGb: String = "64"
+    /// --max-tokens：单次回复上限。留空 = 引擎默认（4096 base / 16384 reasoning）
+    var maxTokens: String = ""
+    /// --max-prompt-tokens：上下文上限。262144 = 包内 context_length.native，实测生效
+    var maxPromptTokens: String = "262144"
+    /// --no-jit：JANG affine 包在未传 --enable-jit 时会**自行开启** JIT，
+    /// 这是唯一的逃生门（JIT 编译在部分 macOS 版本上会崩）
+    var noJit: Bool = false
 
     init() {}
 
@@ -2401,6 +2476,7 @@ struct VmlxConfig: Codable {
         speculativeModel      = (try? c.decode(String.self, forKey: .speculativeModel))      ?? speculativeModel
         numDraftTokens        = (try? c.decode(String.self, forKey: .numDraftTokens))        ?? numDraftTokens
         disableNativeMtp      = (try? c.decode(Bool.self,   forKey: .disableNativeMtp))      ?? disableNativeMtp
+        textOnly              = (try? c.decode(Bool.self,   forKey: .textOnly))              ?? textOnly
         toolCallParser        = (try? c.decode(String.self, forKey: .toolCallParser))        ?? toolCallParser
         reasoningParser       = (try? c.decode(String.self, forKey: .reasoningParser))       ?? reasoningParser
         defaultEnableThinking = (try? c.decode(String.self, forKey: .defaultEnableThinking)) ?? defaultEnableThinking
@@ -2408,6 +2484,14 @@ struct VmlxConfig: Codable {
         logLevel              = (try? c.decode(String.self, forKey: .logLevel))              ?? logLevel
         defaultTopP           = (try? c.decode(String.self, forKey: .defaultTopP))           ?? defaultTopP
         defaultTopK           = (try? c.decode(String.self, forKey: .defaultTopK))           ?? defaultTopK
+        cacheMemoryMb         = (try? c.decode(String.self, forKey: .cacheMemoryMb))         ?? cacheMemoryMb
+        ssmStateCacheSize     = (try? c.decode(String.self, forKey: .ssmStateCacheSize))     ?? ssmStateCacheSize
+        kvCacheQuantization   = (try? c.decode(String.self, forKey: .kvCacheQuantization))   ?? kvCacheQuantization
+        usePagedCache         = (try? c.decode(Bool.self,   forKey: .usePagedCache))         ?? usePagedCache
+        blockDiskCacheMaxGb   = (try? c.decode(String.self, forKey: .blockDiskCacheMaxGb))   ?? blockDiskCacheMaxGb
+        maxTokens             = (try? c.decode(String.self, forKey: .maxTokens))             ?? maxTokens
+        maxPromptTokens       = (try? c.decode(String.self, forKey: .maxPromptTokens))       ?? maxPromptTokens
+        noJit                 = (try? c.decode(Bool.self,   forKey: .noJit))                 ?? noJit
     }
 
     /// 把 org/repo 解析成 HF 缓存快照的本地路径。
@@ -2444,7 +2528,18 @@ struct VmlxConfig: Codable {
         if enablePrefixCache              { a += ["--enable-prefix-cache"] }
         if !speculativeModel.isEmpty      { a += ["--speculative-model", speculativeModel] }
         if !numDraftTokens.isEmpty        { a += ["--num-draft-tokens", numDraftTokens] }
+        // 这两项必须成对下发：本默认包单开 --text-only 仍会 exit=3（见字段注释）
         if disableNativeMtp               { a += ["--disable-native-mtp"] }
+        if textOnly                       { a += ["--text-only"] }
+        // 实测最优默认值（内存/缓存/上下文）
+        if !cacheMemoryMb.isEmpty         { a += ["--cache-memory-mb", cacheMemoryMb] }
+        if !ssmStateCacheSize.isEmpty     { a += ["--ssm-state-cache-size", ssmStateCacheSize] }
+        if !kvCacheQuantization.isEmpty   { a += ["--kv-cache-quantization", kvCacheQuantization] }
+        if usePagedCache                  { a += ["--use-paged-cache"] }
+        if !blockDiskCacheMaxGb.isEmpty   { a += ["--block-disk-cache-max-gb", blockDiskCacheMaxGb] }
+        if !maxTokens.isEmpty             { a += ["--max-tokens", maxTokens] }
+        if !maxPromptTokens.isEmpty       { a += ["--max-prompt-tokens", maxPromptTokens] }
+        if noJit                          { a += ["--no-jit"] }
         if !toolCallParser.isEmpty        { a += ["--tool-call-parser", toolCallParser] }
         if !reasoningParser.isEmpty       { a += ["--reasoning-parser", reasoningParser] }
         if !defaultEnableThinking.isEmpty { a += ["--default-enable-thinking", defaultEnableThinking] }
@@ -5882,12 +5977,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 每个组合独立量化缓存，不重启不生效。port/output dir 改动同样需重启（进程启动时才读）。
     /// vMLX 引擎的参数菜单。
     ///
-    /// 只暴露常用旋钮，全部用固定档位（choiceItems/boolItems）—— 自由文本入口要
-    /// 在 pickCustom 里逐 tag 校验，v1 不做；非常规值手改 config.json 仍然生效
+    /// vMLX 参数菜单。分四组，全用固定档位（choiceItems/boolItems）——自由文本入口要在
+    /// pickCustom 里逐 tag 校验，非常规值手改 config.json 仍然生效
     /// （与 Splash 隐藏项同一纪律：隐藏 ≠ 删字段）。
-    /// 刻意不列的项：--speculative-model / --num-draft-tokens（默认包自带原生 MTP，不需要）、
-    /// --disable-native-mtp（逃生门，手改配置）、--tool-call-parser / --reasoning-parser
-    /// （引擎 auto 已按模型判定）、--default-top-p / --default-top-k（隐藏项）。
+    ///
+    /// **已摘出菜单的三项**（字段与 serveArguments 拼装都保留，手改配置仍生效）：
+    ///   - --speculative-model：与包内置原生 MTP 抢通道，本默认包不需要
+    ///   - --default-enable-thinking / --default-temperature：包内 jang_config.json
+    ///     已定死（reasoning.default="on"、temp 0.6/1.0），菜单再暴露就是第二个真值来源
+    ///
+    /// **默认值全部来自真机冒烟**（Ornith JANG_4M：12s 就绪 / 400tok 102.2 tok/s），
+    /// 不是照抄引擎文档。
     private func vmlxSettingsItems() -> [NSMenuItem] {
         var items: [NSMenuItem] = []
         items.append(disabled("Changes apply on restart"))
@@ -5913,6 +6013,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 customLabel: "", tag: kTagVmlxMaxNumSeqs, custom: false)),
         ])
 
+        // 这一组是**生死项**：两项必须成对，单开 Text-only 会让本默认包 exit=3。
+        // 菜单没法挂长文本，所以第一行用小字说明，避免用户照着单开一项把自己搞崩。
+        items += section("Loading (this pack needs both)", [
+            submenuItem("Text only  --text-only", items: boolItems(
+                on: cfg.vmlx.textOnly,
+                onLabel: "On (required by this pack)", offLabel: "Off (multimodal path)",
+                tag: kTagVmlxTextOnly)),
+            submenuItem("Disable native MTP  --disable-native-mtp", items: boolItems(
+                on: cfg.vmlx.disableNativeMtp,
+                onLabel: "On (required by this pack)", offLabel: "Off (use MTP head)",
+                tag: kTagVmlxDisableNativeMtp)),
+            disabled("Both must be On for Ornith JANG_4M — one alone fails at startup"),
+        ])
+
+        items += section("Memory & cache", [
+            // 引擎默认只按显存 15% 给 KV 缓存，这是提速的最大杠杆
+            submenuItem("Cache memory  --cache-memory-mb", items: choiceItems(
+                current: cfg.vmlx.cacheMemoryMb,
+                options: [("8192", "8192 (8 GB)"), ("16384", "16384 (16 GB, tested best)"),
+                          ("24576", "24576 (24 GB)"), ("32768", "32768 (32 GB)")],
+                customLabel: "", tag: kTagVmlxCacheMemoryMb, custom: false)),
+            // hybrid 模型专有：0 = 纯 SSD，prefix cache 命中会因缺 SSM 状态而白费
+            submenuItem("SSM state cache  --ssm-state-cache-size", items: choiceItems(
+                current: cfg.vmlx.ssmStateCacheSize,
+                options: [("0", "0 (SSD only — prefix hits wasted)"),
+                          ("4", "4"), ("8", "8 (tested best)"), ("16", "16")],
+                customLabel: "", tag: kTagVmlxSsmStateCacheSize, custom: false)),
+            submenuItem("KV quantization  --kv-cache-quantization", items: choiceItems(
+                current: cfg.vmlx.kvCacheQuantization,
+                options: [("q8", "q8 (half KV memory, no slowdown)"),
+                          ("q4", "q4 (smaller, some quality loss)"),
+                          ("none", "none (full precision)")],
+                customLabel: "", tag: kTagVmlxKvQuant, custom: false)),
+            submenuItem("Block disk cache  --block-disk-cache-max-gb", items: choiceItems(
+                current: cfg.vmlx.blockDiskCacheMaxGb,
+                options: [("16", "16 GB"), ("32", "32 GB"),
+                          ("64", "64 GB (default)"), ("128", "128 GB")],
+                customLabel: "", tag: kTagVmlxBlockDiskMaxGb, custom: false)),
+            submenuItem("Paged cache  --use-paged-cache", items: boolItems(
+                on: cfg.vmlx.usePagedCache,
+                onLabel: "On", offLabel: "Off (default — block disk cache covers it)",
+                tag: kTagVmlxUsePagedCache)),
+        ])
+
         items += section("Decoding", [
             submenuItem("Continuous batching  --continuous-batching", items: boolItems(
                 on: cfg.vmlx.continuousBatching,
@@ -5922,18 +6066,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 on: cfg.vmlx.enablePrefixCache,
                 onLabel: "On", offLabel: "Off (default)",
                 tag: kTagVmlxPrefixCache)),
-            // 本默认包自带原生 MTP 头，外部草稿模型是可选项；路径是长自由文本，
-            // 同样用 Set/Clear 两段式而不是 Custom… 档位。
-            submenuItem("Speculative model  --speculative-model", items: vmlxSpecModelItems()),
-            submenuItem("Thinking  --default-enable-thinking", items: choiceItems(
-                current: cfg.vmlx.defaultEnableThinking,
-                options: [("", "Model default (this pack: on)"), ("true", "On"), ("false", "Off")],
-                customLabel: "", tag: kTagVmlxEnableThinking, custom: false)),
-            submenuItem("Temperature  --default-temperature", items: choiceItems(
-                current: cfg.vmlx.defaultTemperature,
-                options: [("", "Package preset (coding 0.6 / general 1.0)"),
-                          ("0.6", "0.6 (coding)"), ("0.7", "0.7"), ("1.0", "1.0 (general)")],
-                customLabel: "", tag: kTagVmlxTemperature, custom: false)),
+            submenuItem("Max output tokens  --max-tokens", items: choiceItems(
+                current: cfg.vmlx.maxTokens,
+                options: [("", "Engine default (4096 / 16384 reasoning)"),
+                          ("2048", "2048"), ("4096", "4096"),
+                          ("8192", "8192"), ("16384", "16384")],
+                customLabel: "", tag: kTagVmlxMaxTokens, custom: false)),
+            submenuItem("Max prompt tokens  --max-prompt-tokens", items: choiceItems(
+                current: cfg.vmlx.maxPromptTokens,
+                options: [("32768", "32768 (32K)"), ("65536", "65536 (64K)"),
+                          ("131072", "131072 (128K)"),
+                          ("262144", "262144 (256K — native, tested)")],
+                customLabel: "", tag: kTagVmlxMaxPromptTokens, custom: false)),
         ])
 
         items += section("Diagnostics", [
@@ -5942,6 +6086,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 options: [("", "Engine default"), ("DEBUG", "DEBUG"), ("INFO", "INFO"),
                           ("WARNING", "WARNING"), ("ERROR", "ERROR")],
                 customLabel: "", tag: kTagVmlxLogLevel, custom: false)),
+            // JANG affine 包在未传 --enable-jit 时会自行开 JIT，这是唯一逃生门
+            submenuItem("Disable JIT  --no-jit", items: boolItems(
+                on: cfg.vmlx.noJit,
+                onLabel: "On (escape hatch if JIT crashes)", offLabel: "Off (default — JIT auto-on)",
+                tag: kTagVmlxNoJit)),
         ])
         return items
     }
@@ -6330,8 +6479,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 图像引擎与两个 LLM 引擎同一原则：只列本机已下载的。
         // 探测在后台 tick 里做（要 spawn python），这里只读缓存，绝不阻塞主线程。
         case .mfluxible: list = mfluxibleInstalledModels().map { ModelEntry(name: $0, kind: .image) }
-        // vMLX 与 splash 同样从 HF 缓存解析 org/repo，语义正确
-        case .vmlx:   list = splashInstalledModels().map { ModelEntry(name: $0, kind: .chat) }
+        // vMLX 同时能跑两类布局：Models 下的实体包 + Models/hf-hub 里的 HF 缓存包
+        //（见 vmlxInstalledModels 的注释：不能复用 splashInstalledModels，它会把
+        // hf-hub 当 org 列出垃圾条目）
+        case .vmlx:   list = vmlxInstalledModels()
         }
         modelListCache[key] = (Date(), list)
         return list
@@ -6378,6 +6529,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     ///
     /// 纪律不变：**只列 `list` 实际输出的包**（或退回扫盘时只列盘上真有的包），
     /// 绝不列引擎支持的幻影清单。
+    /// vMLX 的本机模型清单。**不能直接复用 splashInstalledModels()**：
+    /// 那个函数的第 1 段把 `engineModelsDir` 下的 `<owner>/<name>` 无判定地全部收下，
+    /// 而 vMLX 的 engineModelsDir 是 Models 根 —— 那会把 `hf-hub` 当成 owner，
+    /// 列出 `hf-hub/models--dealignai--Ornith...` 这种垃圾条目。
+    ///
+    /// 这里把两种布局分开扫，各自用自己的判定：
+    ///   ① 实体包 `<Models>/<org>/<model>`：必须有 config.json / model_index.json /
+    ///      *.safetensors 之一（looksLikeModelPackage），并排除图像扩散包。
+    ///      这条判定顺带滤掉 `Models/incoai/incoai` 这类「装着模型的中间目录」。
+    ///   ② HF 缓存 `<hfHubDir>/models--<org>--<name>`：显示成 `org/name`，
+    ///      与 VmlxConfig.resolvedModelArg 的解析口径一致（它也是按这个名字反查 refs/main）。
+    ///
+    /// 只扫两层：与 mlxInstalledModels 的扫盘分支同深度，保持两个页签行为一致。
+    private func vmlxInstalledModels() -> [ModelEntry] {
+        let fm = FileManager.default
+        var out: [String: ModelKind] = [:]
+
+        // ① 实体包：<Models>/<org>/<model>
+        let root = unifiedModelsRoot
+        if let owners = try? fm.contentsOfDirectory(atPath: root.path) {
+            for owner in owners where !owner.hasPrefix(".") {
+                // hf-hub 是缓存布局的容器，不是 org，交给下面第 ② 段
+                if owner == "hf-hub" { continue }
+                let dir = root.appendingPathComponent(owner)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
+                for name in names where !name.hasPrefix(".") {
+                    let pkg = dir.appendingPathComponent(name)
+                    var pkgIsDir: ObjCBool = false
+                    guard fm.fileExists(atPath: pkg.path, isDirectory: &pkgIsDir), pkgIsDir.boolValue else { continue }
+                    guard looksLikeModelPackage(at: pkg) else { continue }
+                    // vMLX 只服务文本生成，图像扩散包不列（与 splash 同一纪律）
+                    if isDiffusionPipelinePackage(at: pkg) { continue }
+                    if isImageModelPackage(at: pkg) { continue }
+                    out["\(owner)/\(name)"] = .chat
+                }
+            }
+        }
+
+        // ② HF 缓存：models--<owner>--<name>
+        // repo 名里本身可能含 "--"，所以只按第一处分隔（与 huggingface_hub 解析一致）
+        if let entries = try? fm.contentsOfDirectory(atPath: hfHubDir.path) {
+            for e in entries where e.hasPrefix("models--") {
+                let body = e.dropFirst("models--".count)
+                guard let sep = body.range(of: "--") else { continue }
+                let owner = String(body[body.startIndex..<sep.lowerBound])
+                let name  = String(body[sep.upperBound...])
+                if owner.isEmpty || name.isEmpty { continue }
+                if isDiffusionHFCacheEntry(hfHubDir.appendingPathComponent(e)) { continue }
+                if out["\(owner)/\(name)"] == nil { out["\(owner)/\(name)"] = .chat }
+            }
+        }
+
+        return out.keys.sorted().map { ModelEntry(name: $0, kind: out[$0] ?? .other) }
+    }
+
     private func mlxInstalledModels() -> [ModelEntry] {
         let fm = FileManager.default
         // 用字典而非 Set 去重：同名条目以先出现的 TYPE 为准（list 输出不会重名，
@@ -6903,6 +7111,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagVmlxEnableThinking:  cfg.vmlx.defaultEnableThinking = v
         case kTagVmlxTemperature:     cfg.vmlx.defaultTemperature = v
         case kTagVmlxLogLevel:        cfg.vmlx.logLevel = v
+        // 实测最优默认值旋钮（textOnly / disableNativeMtp 是生死项，见 VmlxConfig 注释）
+        case kTagVmlxTextOnly:         cfg.vmlx.textOnly = (v == "on")
+        case kTagVmlxDisableNativeMtp: cfg.vmlx.disableNativeMtp = (v == "on")
+        case kTagVmlxCacheMemoryMb:    cfg.vmlx.cacheMemoryMb = v
+        case kTagVmlxSsmStateCacheSize: cfg.vmlx.ssmStateCacheSize = v
+        case kTagVmlxKvQuant:          cfg.vmlx.kvCacheQuantization = v
+        case kTagVmlxUsePagedCache:    cfg.vmlx.usePagedCache = (v == "on")
+        case kTagVmlxBlockDiskMaxGb:   cfg.vmlx.blockDiskCacheMaxGb = v
+        case kTagVmlxMaxTokens:        cfg.vmlx.maxTokens = v
+        case kTagVmlxMaxPromptTokens:  cfg.vmlx.maxPromptTokens = v
+        case kTagVmlxNoJit:            cfg.vmlx.noJit = (v == "on")
         default: return
         }
         cfg.save()
