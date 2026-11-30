@@ -6542,6 +6542,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     ///      与 VmlxConfig.resolvedModelArg 的解析口径一致（它也是按这个名字反查 refs/main）。
     ///
     /// 只扫两层：与 mlxInstalledModels 的扫盘分支同深度，保持两个页签行为一致。
+    /// **且只列 vMLX 原生包**（见下面的 isVmlxNativePackage）—— 用户在 Models 下
+    /// 为其他引擎准备的通用包不进这个菜单。
+    ///
+    /// 是否为 **vMLX 原生包**（JANG 量化包 / vMLX 定制包）。
+    ///
+    /// 判据：包根带 `jang_config.json`（JANG 的采样/思考/上下文预设）
+    /// 或 `vmlx_mtp_tuning.json`（原生 MTP 调参档）。这两个文件属 vMLX / JANG
+    /// 生态专有，通用 mlx-community 包与 splash 包都没有 —— 真机实测
+    /// `~/Models` 下 6 个实体包 + 5 个 HF 缓存包里**只有 Ornith 命中**。
+    ///
+    /// 为什么要这道过滤：vMLX 页签的 Model 菜单若把 Models 下所有包都列出来，
+    /// 用户会看到一堆「为别的引擎下的」模型。要跑非 JANG 包仍有
+    /// 「Custom model (org/repo or path)…」入口，不会堵死。
+    private func isVmlxNativePackage(at dir: URL) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dir.appendingPathComponent("jang_config.json").path) { return true }
+        if fm.fileExists(atPath: dir.appendingPathComponent("vmlx_mtp_tuning.json").path) { return true }
+        return false
+    }
+
+    /// HF 缓存条目 → 当前快照目录（`refs/main` 指向的那份）。读不到返回 nil。
+    /// 与 `VmlxConfig.resolvedModelArg` 同一套解析规则（refs/main 必须 trim）。
+    private func hfCacheSnapshot(_ entryDir: URL) -> URL? {
+        let refs = entryDir.appendingPathComponent("refs/main")
+        guard let commit = (try? String(contentsOfFile: refs.path))?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !commit.isEmpty else { return nil }
+        let snap = entryDir.appendingPathComponent("snapshots").appendingPathComponent(commit)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: snap.path, isDirectory: &isDir),
+              isDir.boolValue else { return nil }
+        return snap
+    }
+
     private func vmlxInstalledModels() -> [ModelEntry] {
         let fm = FileManager.default
         var out: [String: ModelKind] = [:]
@@ -6564,6 +6598,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     // vMLX 只服务文本生成，图像扩散包不列（与 splash 同一纪律）
                     if isDiffusionPipelinePackage(at: pkg) { continue }
                     if isImageModelPackage(at: pkg) { continue }
+                    // 只列 vMLX 原生（JANG / vMLX 定制）包
+                    guard isVmlxNativePackage(at: pkg) else { continue }
                     out["\(owner)/\(name)"] = .chat
                 }
             }
@@ -6578,9 +6614,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 let owner = String(body[body.startIndex..<sep.lowerBound])
                 let name  = String(body[sep.upperBound...])
                 if owner.isEmpty || name.isEmpty { continue }
-                if isDiffusionHFCacheEntry(hfHubDir.appendingPathComponent(e)) { continue }
+                let entry = hfHubDir.appendingPathComponent(e)
+                if isDiffusionHFCacheEntry(entry) { continue }
+                // 判定必须落在快照目录上：不同 revision 的包内容可能完全不同
+                guard let snap = hfCacheSnapshot(entry), isVmlxNativePackage(at: snap) else { continue }
                 if out["\(owner)/\(name)"] == nil { out["\(owner)/\(name)"] = .chat }
             }
+        }
+
+        // fail-open：配置里的模型无论如何都要出现 —— 用户手填非 JANG 包时
+        // 不至于「菜单里看不见自己在跑什么」。绝对路径不塞（不是 org/repo 形态）。
+        let configured = cfg.vmlx.model
+        if configured.contains("/"), !configured.hasPrefix("/"), out[configured] == nil {
+            out[configured] = .chat
         }
 
         return out.keys.sorted().map { ModelEntry(name: $0, kind: out[$0] ?? .other) }
