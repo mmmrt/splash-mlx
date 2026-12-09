@@ -36,6 +36,17 @@ engine selected in that tab.
   snapshots and mapped back to the engine's own model keys. A *Custom…* entry is always there if
   you want to type a model yourself. Models somewhere weird? Point at the folder yourself in
   *Settings → Model folder*.
+
+  For Splash the list is assembled from four places, all filtered through one predicate
+  (`isServableSplashPackage`) so the rules never diverge: the App-managed store
+  (`~/Library/Application Support/Splash/models`), the Hugging Face cache (`models--owner--name`),
+  the sibling packages in the current model's owner folder, and — new in this release — the whole
+  `~/Models` library walked two levels deep as `owner/name`. The fourth source is what makes a
+  model reachable when it lives in a *different* owner directory than the one currently loaded;
+  previously only the current owner was ever expanded, so `~/Models/unsloth/…` was structurally
+  invisible while `~/Models/dealignai/…` was loaded. Run `Splash-MLX --models` to see the four
+  roots and the final list.
+
 - **Start / Pause / Stop / Restart** — greyed out until they actually do something. Pause freezes it:
   memory stays held, CPU goes quiet.
 - **Settings** — shows up once it is running. Each engine has its own options, and an option only
@@ -45,14 +56,6 @@ While it runs you can watch how fast it is going, how much memory it is using, a
 point your apps at. With an image engine selected, that address serves an image API instead of a
 chat one — see [Image generation](#image-generation-mfluxible) and
 [Image generation (sd.cpp)](#image-generation-sdcpp).
-
-**Per-model launch profiles.** Switching a model also applies that model's launch parameters
-(`--model-dir`, `--mmproj`, draft model, context, memory and expert-memory settings) from
-`Config.profiles`, keyed by model name. This matters because with Splash `--model` is only the ID
-the API reports — the weights actually loaded come from `--model-dir`. Without profiles, switching
-Qwen4 → Ornith could report "Ornith" while silently still running Qwen4. On first run the current
-parameters are adopted into a profile for the current model; inspect them with
-`Splash-MLX --profiles`.
 
 The menu also shows how hot the machine is — CPU and GPU temperature, colour-coded green / orange /
 red as it climbs, next to total power draw. That row works whether or not a model is running, since
@@ -186,6 +189,18 @@ open /Applications/SplashMLX.app
 look like it had no effect. It also stops any managed engine (and its children) before replacing
 the bundle, so no orphaned process is left holding a port or tens of GB of memory.
 
+When you only changed the UI or the model list and do not want to pay for a weight reload, keep the
+engine alive across the rebuild:
+
+```bash
+SKIP_ENGINE_STOP=1 ./build.sh
+```
+
+The engine is spawned into its own session (`POSIX_SPAWN_SETSID`), so `pkill`-ing the App does not
+take it down; the rebuilt App re-adopts it through the pidfile and reports `running (managed)`
+instead of spawning a second process on a port it does not own. Leave it off when the engine binary
+or the launch arguments changed — those need a real restart to take effect.
+
 Needs Xcode Command Line Tools (`xcrun swiftc`, `iconutil`), Apple Silicon and macOS 13+.
 
 You also need at least one of the engines:
@@ -211,17 +226,80 @@ Model weights for mfluxible go in the standard Hugging Face cache
 (`~/.cache/huggingface/hub/models--<org>--<name>`). The menu lists a model only once its pinned
 snapshot is complete — a half-downloaded repo is not a model.
 
+## Per-model settings vs. global settings
+
+Settings fall into two classes, and only the first one is tracked per model.
+
+**Per-model (9 fields, stored in `Config.profiles` keyed by model name).** Switching a model
+applies that model's group as a whole:
+
+| Field | Flag | Notes |
+|---|---|---|
+| `serveModelDir` | `--model-dir` | the directory the engine actually loads |
+| `mmproj` | `--mmproj` | separate vision projector for GGUF |
+| `draftModel` | `--draft-model` | speculative-decoding draft head |
+| `revision` | `--revision` | branch / tag / commit |
+| `languageOnly` | `--language-only` | skip vision prep and loading |
+| `maxContext` | `--max-context` | `auto` = the model's native window |
+| `pleMemory` | `--ple-memory` | PLE table cap |
+| `expertMemory` | `--expert-memory` | expert store cap |
+| `maxMemory` | `--max-memory` | total memory budget |
+
+**Global (one value shared by every model).** Port, host, API key, allowed origin, cache and
+disk-cache limits, concurrency, timeouts, sampling defaults, reasoning effort, temperature row,
+theme, login item, model-folder overrides. Changing one of these affects whichever model is
+loaded — they are bound to the process, not to the weights.
+
+The split is not cosmetic. With Splash, `--model` is only the ID the API reports; the weights
+actually loaded come from `--model-dir`. Switching "model" without switching `--model-dir` gives a
+failure with no error at all: the server starts, the API reports the new name, and the old weights
+keep running. That is why these nine travel as a group and are applied with no field-level merging
+(a merge would leak the previous model's `--model-dir` into the new one).
+
+**Saving is explicit.** Two moments write to `profiles`:
+
+1. **First run / first switch to a model** — the current values are adopted into a profile for it
+   (`adoptCurrentModelProfileIfNeeded`). Idempotent: an existing entry is never overwritten.
+2. **`Model ▸ Save current params for this model`** — saves/overwrites the profile for the model
+   that is selected right now.
+
+Tuning a setting afterwards does **not** silently rewrite the profile — otherwise a value you meant
+for this session only would quietly become permanent. Save it explicitly when you want it kept.
+
+**No profile yet means the three path fields are cleared.** Selecting a model with no stored
+profile blanks `serveModelDir`, `mmproj` and `draftModel`; the performance fields are left alone.
+Path fields say *what the model is*, so a stale value makes the engine start cleanly under the new
+name while running the old weights — clearing them degrades to an honest error or Hub resolution.
+Clearing context/memory would only make you re-enter numbers, so those stay.
+
+**Only Splash has this.** The `--model` / `--model-dir` pairing is a Splash-specific semantics;
+mlx-serve and mfluxible have no equivalent, so `Save current params for this model` appears only
+under the Splash engine. Inspect every profile with `Splash-MLX --profiles`; switch through the
+same code path as the menu with `Splash-MLX --profiles --set-model <name>`.
+
 ## Configuration
 
 Settings live in `~/Library/Application Support/SplashMLX/config.json`, with one section per engine,
 so switching back and forth keeps each engine's model, port and flags as you left them. Chat and
 Image keep independent state (engine, pid, port, model, run state) — `--status` prints both slots.
 
+Three levels of state, in order of scope:
+
+| Scope | Where | Example |
+|---|---|---|
+| This machine | `config.json` top level | port, host, cache limits |
+| This engine (per tab) | `chatEngine` / `mlx` / `mfluxible` / `sdcpp` / `vmlx` sections | that engine's flags |
+| This model | `profiles.<owner/name>` | `--model-dir`, `--mmproj`, context, memory |
+
+Only the last one follows the weights. See
+[Per-model settings vs. global settings](#per-model-settings-vs-global-settings).
+
 Useful read-only diagnostics from the CLI:
 
 ```bash
 Splash-MLX --status          # both tabs: engine, pid, state, port, model, args
 Splash-MLX --states          # menu state-machine truth table + live state
+Splash-MLX --models          # the four model scan roots and what each contributes
 Splash-MLX --profiles        # per-model profiles and the 9 model-bound fields
 Splash-MLX --dump-menu       # built menu with item availability
 Splash-MLX --engine-flags    # which serve flags this engine accepts
