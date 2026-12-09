@@ -2933,7 +2933,7 @@ struct SdCppConfig: Codable {
     ///     留空 + 12 步：cfg 7.0 → 翻转率 0.317（干净）；cfg 1.0 → 0.655 且 lap 反涨到 0.041。
     ///     cfg 1.0 = 关闭引导，模型失去纠正高频漂移的能力，步数加上去也没用。
     ///  3. 所以默认必须是「留空 + 足够步数 + cfg 在 3.5–7.0」。
-    ///     `--steps` 在留空时才真正生效，`--scheduler flux` 同理。
+    ///     `--steps` 在留空时才真正生效，`--scheduler` 同理。
     ///     当前默认取 15 步 + cfg 7.0（用户选的档）：干净且细节最足。
     var sigmas: String = ""
     /// `--steps`：采样步数。
@@ -2967,8 +2967,13 @@ struct SdCppConfig: Codable {
     /// `--scheduler`：sigma 调度器。**给了 `--sigmas` 预设时本项被忽略**
     /// （实测：两者同传，日志不再打印 `get_sigmas with Flux scheduler`，走的是预设序列）。
     ///
-    /// 保留 flux 作为"清空 sigmas 之后"的合理回退，因为 Qwen-Image 系就是 flux 调度。
-    var scheduler: String = "flux"
+    /// 默认 smoothstep，**不是** flux。旧注释写「Qwen-Image 系就是 flux 调度」，实测证伪：
+    /// 不传 `--scheduler` 时引擎确实自动选 flux（日志 `get_sigmas with Flux scheduler`），
+    /// 但那个默认对 Qwen-Image 是差的 —— 它把 45% 的像素压进死白区（中间调只剩 54%）。
+    /// 同参数实测（Q5_K_M / 512² / 15 步 / cfg 7.0 / seed 777）：
+    ///   smoothstep 中间调 84.35% 锐度 14.38 ｜ beta 82.73% / 13.29 ｜ discrete 79.93% / 10.89
+    ///   flux 54.16% / 9.24 ｜ karras 48.75% / 9.28 ｜ exponential 43.44% / 6.46
+    var scheduler: String = "smoothstep"
 
     // ── 内存 / 后端 ─────────────────────────────────────────────────────
     /// `--backend`：后端分配。**默认 "te=cpu" 是崩溃规避的硬需求**，见结构体顶部说明。
@@ -3064,7 +3069,7 @@ struct SdCppConfig: Codable {
     /// flag 名全部来自 `sd-server --help` 实测，几个容易踩的点：
     /// - 监听参数是 `--listen-ip` / `--listen-port`，不是 `--host` / `--port`
     /// - 文本编码器是 `--llm`（Qwen 系），不是 SD1.5/SDXL 的 `--t5xxl`
-    /// - 采样调度器是 `--scheduler`（值 `flux`），不是旧版的 `--schedule`
+    /// - 采样调度器是 `--scheduler`（值 `smoothstep`），不是旧版的 `--schedule`
     var serveArguments: [String] {
         var a: [String] = []
         // 三个组件：路径为空就不传（让引擎自己报缺参，比传空串的错误信息清楚）
@@ -7963,8 +7968,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 customLabel: "", tag: kTagSdCppSampling, custom: false)),
             submenuItem("Scheduler  --scheduler", items: choiceItems(
                 current: cfg.sdcpp.scheduler,
-                options: [("flux", "flux (Qwen-Image default)"), ("discrete", "discrete"),
-                          ("karras", "karras"), ("exponential", "exponential")],
+                options: [("smoothstep", "smoothstep (sharpest, 84% midtones)"),
+                          ("beta", "beta (best shadow detail, 83% midtones)"),
+                          ("discrete", "discrete (safe fallback, 80% midtones)"),
+                          ("flux", "flux (engine default — washes out 45% to white)"),
+                          ("karras", "karras (14% blown highlights)"),
+                          ("exponential", "exponential (worst — 19% blown highlights)")],
                 customLabel: "", tag: kTagSdCppScheduler, custom: false)),
             disabled(cfg.sdcpp.hasSigmaOverride
                 ? "  --scheduler is ignored while a sigma preset is set."
