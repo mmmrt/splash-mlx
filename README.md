@@ -1,25 +1,34 @@
 # Splash-MLX
 
-A menu bar control panel for local inference on Apple silicon. It drives three engines:
+A menu bar control panel for local inference on Apple silicon. It drives four engines across two
+independent tabs:
 
-- **[Splash](https://github.com/incoai/splash)** — Inco AI's native engine
-- **[mlx-serve](https://github.com/ddalcu/mlx-serve)** — a native Zig server for MLX models
-- **[mfluxible](https://github.com/wesbiggs/mfluxible)** — a streaming HTTP API for image
-  generation on Apple silicon, built on [mflux](https://github.com/filipstrand/mflux)
-  (Qwen-Image, FLUX, Z-Image and friends)
+| Tab | Engines | What they serve |
+|---|---|---|
+| **Chat** | **[Splash](https://github.com/incoai/splash)** · **[mlx-serve](https://github.com/ddalcu/mlx-serve)** · **vMLX** | text / multimodal chat (OpenAI-compatible) |
+| **Image** | **[sd.cpp](https://github.com/leejet/stable-diffusion.cpp)** · **[mfluxible](https://github.com/wesbiggs/mfluxible)** | text-to-image and image editing |
 
-Pick one and Splash-MLX starts, stops and configures it for you. There is no window and no
-Dock icon — it lives entirely in the menu bar.
+mfluxible is a streaming HTTP API built on [mflux](https://github.com/filipstrand/mflux)
+(Qwen-Image, FLUX, Z-Image and friends). vMLX serves the vMLX-format models from `~/Models` and is
+tuned for the Ornith JANG_4M family (defaults measured on real hardware: 12 s to ready,
+102.2 tok/s at 400 tokens).
+
+**Chat and Image run at the same time** — they are separate processes with separate pidfiles,
+ports and model settings. Start a chat model and generate images without stopping either. Within
+each tab the engines are mutually exclusive: switching engines stops the old one.
+
+There is no window and no Dock icon — it lives entirely in the menu bar.
 
 **The engines do all the real work.** This is only a front end: everything that actually runs a
 model belongs to the projects above.
 
 ## What it does
 
-Click the icon and a menu pops up. The menu changes to match whichever engine you picked.
+Click the icon and a menu pops up. Two top-level menus, one per tab; each changes to match the
+engine selected in that tab.
 
-- **Engine** — pick Splash, mlx-serve or Mfluxible. Only one can run at a time. Switch and the
-  other one stops.
+- **Engine** — Chat: Splash / MLX Serve / vMLX. Image: Mfluxible / sd.cpp. Switching stops the old
+  engine in that tab only; the other tab keeps running.
 - **Model** — pick the model to load. Only models already downloaded on this machine are listed —
   no phantom entries, no cloud catalogs. For the LLM engines the list comes from the engine you
   picked (for mlx-serve, its `list` output filtered to chat/completion types — image models never
@@ -33,8 +42,17 @@ Click the icon and a menu pops up. The menu changes to match whichever engine yo
   appears if that engine really understands it — so you cannot pick something that breaks the start.
 
 While it runs you can watch how fast it is going, how much memory it is using, and the address to
-point your apps at. With mfluxible selected, that address serves an image API instead of a chat
-one — see [Image generation](#image-generation-mfluxible).
+point your apps at. With an image engine selected, that address serves an image API instead of a
+chat one — see [Image generation](#image-generation-mfluxible) and
+[Image generation (sd.cpp)](#image-generation-sdcpp).
+
+**Per-model launch profiles.** Switching a model also applies that model's launch parameters
+(`--model-dir`, `--mmproj`, draft model, context, memory and expert-memory settings) from
+`Config.profiles`, keyed by model name. This matters because with Splash `--model` is only the ID
+the API reports — the weights actually loaded come from `--model-dir`. Without profiles, switching
+Qwen4 → Ornith could report "Ornith" while silently still running Qwen4. On first run the current
+parameters are adopted into a profile for the current model; inspect them with
+`Splash-MLX --profiles`.
 
 The menu also shows how hot the machine is — CPU and GPU temperature, colour-coded green / orange /
 red as it climbs, next to total power draw. That row works whether or not a model is running, since
@@ -42,7 +60,7 @@ it is about the Mac, not the engine. See [Temperatures](#temperatures) for the o
 
 ## Image generation (mfluxible)
 
-The third engine runs [mfluxible](https://github.com/wesbiggs/mfluxible), a resident HTTP server for
+One image engine runs [mfluxible](https://github.com/wesbiggs/mfluxible), a resident HTTP server for
 text-to-image (and strength-based image-to-image) on Apple silicon. One process serves one model.
 
 Splash-MLX configures it entirely through environment variables — there are no server flags to
@@ -94,6 +112,45 @@ trained to be sampled without CFG), and **1024px or larger** — small sizes tur
 pixel grid. LoRAs trained with mflux load here via the two LoRA settings above; a LoRA is baked in
 at startup, so changing it restarts the engine.
 
+## Image generation (sd.cpp)
+
+The other image engine runs [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s
+`sd-server` against a local `.gguf` (diffusion model), a text encoder (`--llm`) and a VAE. All three
+paths are required — the menu shows a warning at the top until they are set.
+
+It exposes an OpenAI-compatible image API on port `1234` by default, plus a native
+`/sdcpp/v1/img_gen` endpoint with a structured `lora[]` array (the server **ignores** inline
+`<lora:name:1.0>` in prompts — it just tokenises them as text).
+
+### Sampling quality: scheduler matters more than steps
+
+Measured with Q5_K_M / 512×512 / 15 steps / cfg 7.0 / seed 777. "Midtones" is the share of pixels
+in the 20–235 range — the engine's `flux` default crushes 45% of the image into blown highlights:
+
+| Scheduler | Midtones | Blown white | Sharpness |
+|---|---:|---:|---:|
+| **smoothstep** (default here) | **84.35%** | 2.74% | **14.38** |
+| beta | 82.73% | 2.07% | 13.29 |
+| discrete | 79.93% | 2.81% | 10.89 |
+| flux (engine default) | 54.16% | 1.05% | 9.24 |
+| karras | 48.75% | 14.49% | 9.28 |
+| exponential | 43.44% | 19.10% | 6.46 |
+
+`flux` is what the engine itself selects for Qwen-Image even when `--scheduler` is omitted
+(log: `get_sigmas with Flux scheduler`), so "restore default" cannot fix it. The menu exposes all
+six measured options with their tradeoffs.
+
+**Steps:** 10 is enough with smoothstep (sharpness 14.59 vs 14.38 at 15, 13.81 at 20).
+**CFG:** keep 7.0 in sd.cpp — cfg 1.0 produces a checkerboard grid here (flip-rate 0.655 vs 0.317
+at 7.0), even though Qwen-Image's own Diffusers pipeline defaults to guidance 1.0. The sigma
+schedulers differ, so the upstream value does not transfer. **Resolution dominates runtime:**
+512² ≈ 2.1 s/step (~32 s for 15 steps); 1024² ≈ 19–25 s/step (~5 min). All sigma presets were
+measured to carry a fine grid and are only useful for draft previews.
+
+**Switching engines** from sd.cpp to mfluxible stops the sd-server first. A splash process that
+dies underneath the UI is reported as `stopped (engine exited)` rather than being stuck at
+`waiting for model` — pidfile liveness alone is not treated as service health.
+
 ## Temperatures
 
 Apple silicon does not hand out temperatures through the usual commands:
@@ -121,8 +178,13 @@ shows up within five seconds; no restart needed.
 git clone https://github.com/mmmrt/splash-mlx.git
 cd splash-mlx
 ./build.sh
-open ~/Applications/SplashMLX.app
+open /Applications/SplashMLX.app
 ```
+
+`build.sh` writes **directly to `/Applications`**, so there is only ever one copy — an old
+`~/Applications` build could otherwise win Spotlight / login-item resolution and make a rebuild
+look like it had no effect. It also stops any managed engine (and its children) before replacing
+the bundle, so no orphaned process is left holding a port or tens of GB of memory.
 
 Needs Xcode Command Line Tools (`xcrun swiftc`, `iconutil`), Apple Silicon and macOS 13+.
 
@@ -133,12 +195,17 @@ brew install incoai/tap/splash
 
 brew tap ddalcu/mlx-serve https://github.com/ddalcu/mlx-serve && brew install mlx-serve
 
+# vMLX: no brew formula — binary lives at ~/.local/bin/vmlx (VMLX_BIN overrides)
+
 # mfluxible: no brew formula yet — a venv is enough
 python3.12 -m venv ~/.mfluxible/venv && ~/.mfluxible/venv/bin/pip install mfluxible
+
+# sd.cpp: release binary at /Applications/sd.cpp/ (sd-cli + sd-server)
 ```
 
 Splash-MLX finds the engines anywhere on PATH, plus the usual homes: brew prefixes,
-`~/.local/lib/mlx-serve`, and `~/.mfluxible/venv/bin` for mfluxible (`MFLUXIBLE_BIN` overrides).
+`~/.local/lib/mlx-serve`, `~/.local/bin/vmlx`, `~/.mfluxible/venv/bin` for mfluxible
+(`MFLUXIBLE_BIN` overrides), and `/Applications/sd.cpp` for sd.cpp.
 
 Model weights for mfluxible go in the standard Hugging Face cache
 (`~/.cache/huggingface/hub/models--<org>--<name>`). The menu lists a model only once its pinned
@@ -147,7 +214,23 @@ snapshot is complete — a half-downloaded repo is not a model.
 ## Configuration
 
 Settings live in `~/Library/Application Support/SplashMLX/config.json`, with one section per engine,
-so switching back and forth keeps each engine's model, port and flags as you left them.
+so switching back and forth keeps each engine's model, port and flags as you left them. Chat and
+Image keep independent state (engine, pid, port, model, run state) — `--status` prints both slots.
+
+Useful read-only diagnostics from the CLI:
+
+```bash
+Splash-MLX --status          # both tabs: engine, pid, state, port, model, args
+Splash-MLX --states          # menu state-machine truth table + live state
+Splash-MLX --profiles        # per-model profiles and the 9 model-bound fields
+Splash-MLX --dump-menu       # built menu with item availability
+Splash-MLX --engine-flags    # which serve flags this engine accepts
+Splash-MLX --thermal         # temperature from every available source
+```
+
+Settings changes apply on restart; the UI asks whether to restart the affected tab. A menu option
+only appears if the installed engine actually accepts the underlying flag — unknown flags are
+greyed out with a reason instead of being silently dropped at start-up.
 
 ## License
 
