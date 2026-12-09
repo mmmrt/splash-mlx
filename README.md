@@ -246,9 +246,9 @@ applies that model's group as a whole:
 | `maxMemory` | `--max-memory` | total memory budget |
 
 **Global (one value shared by every model).** Port, host, API key, allowed origin, cache and
-disk-cache limits, concurrency, timeouts, sampling defaults, reasoning effort, temperature row,
-theme, login item, model-folder overrides. Changing one of these affects whichever model is
-loaded — they are bound to the process, not to the weights.
+disk-cache limits, concurrency, queue size, request timeout, sampling defaults, reasoning effort,
+login item, model-folder override. Changing one of these affects whichever model is loaded — they
+are bound to the process, not to the weights.
 
 The split is not cosmetic. With Splash, `--model` is only the ID the API reports; the weights
 actually loaded come from `--model-dir`. Switching "model" without switching `--model-dir` gives a
