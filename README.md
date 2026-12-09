@@ -37,6 +37,14 @@ engine selected in that tab.
   you want to type a model yourself. Models somewhere weird? Point at the folder yourself in
   *Settings → Model folder*.
 
+  Each tab's items are bound to that tab's action at build time, from the tab itself — not
+  inferred from which engine happens to be active. That sounds pedantic, and it is exactly the
+  kind of pedantry this needs: Image has **two** engines (mfluxible, sd.cpp), so a rule reading
+  "assume Chat unless this is mfluxible" silently treats sd.cpp as Chat. When that happened, an
+  Image ▸ Model click ran the Chat path and wrote the diffusion `.gguf` filename into the Chat
+  model field; the next menu build then listed it under Chat. Both ends are now guarded — see
+  [Guards](#guards).
+
   For Splash the list is assembled from four places, all filtered through one predicate
   (`isServableSplashPackage`) so the rules never diverge: the App-managed store
   (`~/Library/Application Support/Splash/models`), the Hugging Face cache (`models--owner--name`),
@@ -153,6 +161,44 @@ measured to carry a fine grid and are only useful for draft previews.
 **Switching engines** from sd.cpp to mfluxible stops the sd-server first. A splash process that
 dies underneath the UI is reported as `stopped (engine exited)` rather than being stuck at
 `waiting for model` — pidfile liveness alone is not treated as service health.
+
+### What the status line reports
+
+sd.cpp has no `tok/s` and no `accept %` — it holds one set of weights and is ready as soon as it
+listens. The status line therefore reports what is loaded plus the sampling preset:
+
+```
+image:     qwen-image-2.1-UC-Q5_K_M.gguf · 15 steps · cfg 7.0 · memory 0.1 GB
+```
+
+The steps segment tells you which knob is actually in control: `turbo · 8 steps` when a sigma
+preset is set (`--steps` is ignored then — measured: `--steps 4` and `--steps 10` both run 8 steps),
+`custom sigmas` when you supplied your own, otherwise the plain step count.
+
+**`memory` is deliberately small.** sd-server runs with `--mmap`, so the ~14 GB of weights are
+file-backed pages the kernel can reclaim at any time, not private memory. `phys_footprint` excludes
+them and reports roughly 0.1 GB at rest, rising to ~0.6 GB mid-generation. The resident size would
+claim ~8 GB while the process is really holding ~1 GB of private memory; showing RSS would erase
+the whole point of mmap and make sd.cpp look far heavier than it is. `footprint -p <pid>` agrees
+with what the menu shows.
+
+### Memory preflight
+
+Before starting, the peak footprint is estimated and compared against free memory. It warns, it
+does not refuse: in the GUI you get an alert with the numbers and can proceed anyway; from the CLI
+it always proceeds and only writes the verdict to the engine log. The estimate is written down
+either way, so a slow start can be explained after the fact:
+
+```
+[Splash-MLX] memory precheck (Image): available 92.1 GB - sd.cpp (Image) estimated 14.2 GB = 77.9 GB headroom -> ok
+```
+
+For sd.cpp the estimate is the sum of the three artifacts on disk (diffusion model + VAE + text
+encoder, ~14.2 GB for Q5_K_M here). Diffusion has **no KV cache** — it denoises step by step with
+no context to keep — so the LLM-style `context × bytes-per-token` formula would have been
+meaningless; that branch is kept separate for this reason. If the paths are unset or missing, a
+conservative 15 GB constant is used instead of zero, because returning zero would silently wave the
+start through and suppress exactly the warning that matters.
 
 ## Temperatures
 
@@ -277,6 +323,35 @@ mlx-serve and mfluxible have no equivalent, so `Save current params for this mod
 under the Splash engine. Inspect every profile with `Splash-MLX --profiles`; switch through the
 same code path as the menu with `Splash-MLX --profiles --set-model <name>`.
 
+## Guards
+
+Two independent type checks stand between a bad model id and the engine. They exist because a
+single wrong value caused a failure that reported nothing: the server started, the API answered
+under the new name, and the old weights kept running.
+
+**`owner/name` shape is required.** A Splash model id is `owner/name` — it contains `/` and does not
+start with one. `Config.selectModel` rejects anything else before touching a single field. Without
+this, selecting a value like `qwen-image-2.1-UC-Q8_0.gguf` (a bare filename — no owner) does not
+fail; it finds no profile for it and takes the "clear the path fields" branch, blanking
+`serveModelDir`, `mmproj` and `draftModel` in one step. A model you had configured carefully loses
+all three of its launch paths, silently, and only discovers it on the next restart.
+
+The same check guards the model list. `splashInstalledModels` always appends the currently
+configured model so it stays visible and selectable even if it lives outside every scanned root —
+but it now appends only values that pass the same shape check (the rule `vmlxInstalledModels` had
+all along). A malformed value therefore cannot manufacture a phantom menu entry that errors the
+moment you click it.
+
+Rejections are stated, not swallowed:
+
+```
+[Splash-MLX] refused to switch model: 'qwen-image-2.1-UC-Q8_0.gguf' is not an owner/name id
+```
+
+**Tab is decided from the tab.** Menu items for a tab are bound to that tab's action using the tab
+value itself, never by inferring from the active engine. See the **Model** bullet above for the
+failure this prevents.
+
 ## Configuration
 
 Settings live in `~/Library/Application Support/SplashMLX/config.json`, with one section per engine,
@@ -305,6 +380,13 @@ Splash-MLX --dump-menu       # built menu with item availability
 Splash-MLX --engine-flags    # which serve flags this engine accepts
 Splash-MLX --thermal         # temperature from every available source
 ```
+
+`--engine-flags` reports gating per engine, because the engines share no vocabulary. For sd.cpp it
+lists the three artifact paths instead of probing LLM flags — the sd-server flag set
+(`--diffusion-model`, `--vae`, `--llm`, `--steps`, …) has nothing in common with the chat one, and
+checking it against the chat table reported 44 flags as unsupported that are simply not applicable.
+Similarly `--rate` declines on both image engines: it would otherwise poll a chat endpoint that
+does not exist on the image port.
 
 Settings changes apply on restart; the UI asks whether to restart the affected tab. A menu option
 only appears if the installed engine actually accepts the underlying flag — unknown flags are
