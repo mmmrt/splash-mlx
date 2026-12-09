@@ -5,7 +5,14 @@
 set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
-APP_DIR="$HOME/Applications/SplashMLX.app"
+# **直接构建进 /Applications**（而不是 ~/Applications）。
+#
+# 旧写法构建到 $HOME/Applications，再由人工拷到 /Applications —— 结果是两份同名 App
+# 长期并存、版本不一定一致：`spotlight`/`open`/开机自启都可能命中旧的那份，出现
+# 「代码改了、也重新构建了、菜单却没变」。构建到哪里，就应该只存在哪一份。
+#
+# 这需要当前用户对 /Applications 有写权限（admin 组默认有）。
+APP_DIR="/Applications/SplashMLX.app"
 BIN_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 OBJ_DIR="$SRC_DIR/.build"
@@ -37,7 +44,7 @@ stop_managed_engine() {
   [ -f "$pidf" ] || return 0
   local pid
   # set -e + pipefail 下命令替换失败会中断整个构建，这里显式兜底
-  pid=$(cat "$pidf" 2>/dev/null | tr -d '[:space:]' || true)
+  pid=$(awk 'NR==1{print $1}' "$pidf" 2>/dev/null || true)
   [ -n "$pid" ] || { /bin/rm -f "$pidf"; return 0; }
 
   local tree
@@ -107,4 +114,4 @@ rm -rf "$OBJ_DIR"
 echo
 echo "✅ Build complete: $APP_DIR"
 echo "   resources: $(ls "$RES_DIR" | wc -l | tr -d ' ') files"
-echo "   launch: open ~/Applications/SplashMLX.app"
+echo "   launch: open $APP_DIR"
