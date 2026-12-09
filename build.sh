@@ -67,12 +67,23 @@ stop_managed_engine() {
 # 第三个是单页签时代的老文件名：App 启动时才会把它迁移成新的两个，
 # 而构建脚本可能在一个从未跑过新 App 的机器上执行（或迁移被跳过），
 # 所以这里也一并兜住，否则那个进程就成了谁都停不掉的孤儿。
-APP_SUPPORT="$HOME/Library/Application Support/SplashMLX"
-for pidfile in "$APP_SUPPORT/splash-mlx-chat.pid" \
-               "$APP_SUPPORT/splash-mlx-image.pid" \
-               "$APP_SUPPORT/splash-mlx.pid"; do
-  stop_managed_engine "$pidfile"
-done
+#
+# **`SKIP_ENGINE_STOP=1` 保留引擎**：纯 UI 改动（菜单项、文案、扫描逻辑）不需要重载权重，
+# 而杀一棵已加载 20 GB 级权重的引擎树、再让用户等它重新读完，纯属浪费。
+# 引擎是 `POSIX_SPAWN_SETSID` 起的独立会话，pkill App 本体不会带走它；
+# 新 App 启动时 `Service.managed()` 会照 pidfile 认领它（`--dump-menu` 里显示
+# `running (managed)` 就是认领成功的证据），既不会重复 spawn、也不会报端口被占。
+# 默认仍为清空 —— 引擎二进制/启动参数有变动时必须走默认路径，否则改了不生效。
+if [ "${SKIP_ENGINE_STOP:-0}" = "1" ]; then
+  echo "[0/7] SKIP_ENGINE_STOP=1 — leaving the managed engine running"
+else
+  APP_SUPPORT="$HOME/Library/Application Support/SplashMLX"
+  for pidfile in "$APP_SUPPORT/splash-mlx-chat.pid" \
+                 "$APP_SUPPORT/splash-mlx-image.pid" \
+                 "$APP_SUPPORT/splash-mlx.pid"; do
+    stop_managed_engine "$pidfile"
+  done
+fi
 
 if pgrep -f "$APP_DIR/Contents/MacOS/" >/dev/null 2>&1; then
   echo "[0/7] quit the running instance (otherwise the old bundle ends up in the Trash)"
