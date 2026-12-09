@@ -3900,9 +3900,20 @@ final class Config: Codable {
     ///   清掉只会让用户重设一遍，没有安全收益。
     ///
     /// - Parameter m: 模型名（`model` 字段的完整值，即 profile 的 key）
-    /// - Returns: 是否套用了已有 profile（false = 走了"清空路径"分支）
+    /// - Returns: 是否套用了已有 profile（false = 走了"清空路径"分支，或被形态防线拒绝）
+    ///
+    /// **形态防线**：splash 的模型 id 是 `owner/name`。不含 "/" 或以 "/" 开头的值
+    /// （典型：误传进来的扩散模型文件名 `qwen-image-2.1-UC-Q8_0.gguf`、绝对路径）
+    /// 不是合法目标，一律拒绝写入。理由：写进 `model` 后会走到下面的「无 profile」
+    /// 分支，把 `serveModelDir` / `mmproj` / `draftModel` 三个路径一起清空 ——
+    /// 一个配好的大模型会因此丢掉全部三条启动参数，且**没有任何报错**。
+    /// 返回值语义不变：false 仍表示"没有套用 profile"。
     @discardableResult
     func selectModel(_ m: String) -> Bool {
+        guard m.contains("/"), !m.hasPrefix("/") else {
+            print("[Splash-MLX] refused to switch model: '\(m)' is not an owner/name id")
+            return false
+        }
         model = m
         if let p = profiles[m] {
             applyModelProfile(p)
@@ -5805,6 +5816,22 @@ enum MemoryPreflight {
         return total
     }
 
+    /// 单文件字节数（测不到 / 不是普通文件时返回 0 —— 与 folderBytes 同一 fail-open 纪律）。
+    ///
+    /// 与 folderBytes 并列而非合并：folderBytes 是**目录**递归求和，sd.cpp 的三件套
+    /// 是三个独立文件（扩散 .gguf / VAE / text encoder），拿目录函数测会得到 0。
+    /// 不做缓存：只在内存预检时调用三次，且路径可能被用户随时改掉（缓存会读到旧值）。
+    ///
+    /// **必须显式排除目录**：`attributesOfItem` 对目录也会返回 `.size`（inode 自身
+    /// 的大小，实测 256 B），不判类型就会把一个目录当成"256 字节的权重"，
+    /// 而这是**低估**方向 —— 少报内存正是内存预检最不能犯的错。
+    static func fileBytes(_ path: String) -> Double {
+        guard !path.isEmpty else { return 0 }
+        guard let a = try? FileManager.default.attributesOfItem(atPath: path),
+              (a[.type] as? FileAttributeType) == .typeRegular else { return 0 }
+        return Double((a[.size] as? NSNumber)?.int64Value ?? 0)
+    }
+
     /// 解析 ctx-size 配置值为 token 数。支持纯数字与 K/M 后缀
     /// （1K=1024，与菜单档位 "32K"→32768 的口径一致，不是 1000）。
     /// 空值 / 非法值返回 nil —— 调用方用保守默认。
@@ -5837,6 +5864,19 @@ enum MemoryPreflight {
     /// base 与 turbo 的权重规模不同：turbo 是蒸馏加速版，驻留更小。
     static let kMfluxPeakGiB: Double = 34
     static let kMfluxTurboPeakGiB: Double = 27
+
+    /// sd.cpp 三件套测不到时的保守峰值（GiB）。
+    ///
+    /// 标定来源（本机实测，`ls -l` 逐个量的字节数，2026-12-10）：
+    ///   扩散模型 qwen-image-2.1-UC-Q5_K_M.gguf   5,221,284,640
+    ///   VAE      qwen_image_2.1_vae_bf16.safetensors   675,509,688
+    ///   encoder  qwen3vl_8b_int8_convrot.safetensors 9,350,798,360
+    ///   合计                                    15,247,592,688 B = 14.20 GiB
+    /// 向上取整到 15 GiB。只用于「路径空 / 文件被移动」的 fail-open 场合 ——
+    /// 正常路径下走三件套实测求和，比这个更准。
+    /// 注意：sd.cpp **没有 KV cache**（扩散模型逐 step 出图，不维护上下文缓存），
+    /// 所以峰值就是权重总量，套 LLM 的 KV 估算毫无意义。
+    static let kAssumedSdCppPeakGiB: Double = 15
 
     /// 模型 key 是否为 turbo 档（按名字判断，mfluxible 没有查询接口）
     static func isTurboModel(_ key: String) -> Bool {
@@ -5882,6 +5922,21 @@ enum MemoryPreflight {
             let ctx = ctxTokens(cfg.mlx.ctxSize) ?? kAssumedCtxTokens
             let kvGiB = ctx * kKVBytesPerToken / giB
             return diskGiB + kvGiB
+        }
+        if s.engine == .sdcpp {
+            // sd.cpp 一次只加载一套权重，且**没有 KV cache**：峰值 = 三件套实体的总量。
+            // 三件套都是磁盘上可测的单个文件（不是目录，所以不能用 folderBytes）。
+            //
+            // 扩散模型路径取 slot 自己的 modelDirOverride —— EngineSlot 在 slot()
+            // 的 image 分支里明确把 cfg.sdcpp.modelPath 放进这个字段（见那段注释），
+            // 不读任何全局量（本函数顶部的纪律：预检可能阻塞等弹窗）。
+            let diffusion = fileBytes(s.modelDirOverride)
+            let vae  = fileBytes(cfg.sdcpp.vaePath)
+            let llm  = fileBytes(cfg.sdcpp.llmPath)
+            let total = diffusion + vae + llm
+            // 测不到（路径空 / 文件被移走）时退回保守常量，**不要返回 0** ——
+            // 返回 0 等于静默放过预检，正是本分支要消灭的失效形态。
+            return total > 0 ? total / giB : kAssumedSdCppPeakGiB
         }
         // Splash 没有本地包体积可测（权重按需加载到 HF 缓存，路径不由本 App 决定），
         // 用与 mlx 同口径的 KV 估算兜底。宁可高估：漏掉警告的代价远大于多弹一次窗。
@@ -6461,9 +6516,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             if isStarting(tab) { menu.addItem(disabled("⏳ \(label): loading model…")) }
             if isStopping(tab) {
-                // 图像引擎没有 SSD 落盘窗口，停机文案不套用 LLM 的说法
-                menu.addItem(disabled(slotFor(tab).engine == .mfluxible
-                    ? "⏳ \(label): stopping…" : "⏳ \(label): stopping… flushing SSD cache"))
+                // 两个图像引擎（mfluxible / sdcpp）都没有 SSD 落盘窗口，
+                // 停机文案不套用 LLM 的说法。穷举 switch 而非 `== .mfluxible`
+                // 否定式判据：后者会让后加的 sdcpp 静默落穿到 LLM 文案。
+                let detail: String
+                switch slotFor(tab).engine {
+                case .mfluxible, .sdcpp:  detail = "stopping…"
+                case .splash, .mlx, .vmlx: detail = "stopping… flushing SSD cache"
+                }
+                menu.addItem(disabled("⏳ \(label): \(detail)"))
             }
         }
         menu.addItem(.separator())
@@ -6518,7 +6579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             // （chatEngine 不接受 .mfluxible，slot() 只会把它兜底成 mlx）。
             out.append(submenuItem("Engine  ·  \(cfg.chatEngine == .mfluxible ? Engine.mlx.displayName : cfg.chatEngine.displayName)",
                                    items: engineItems()))
-            out.append(submenuItem("Model  ·  \(modelShortName())", items: modelItems()))
+            out.append(submenuItem("Model  ·  \(modelShortName())", items: modelItems(tab: .chat)))
 
             out += lifecycleItems(tab: .chat, policy: policy, snap: snap)
 
@@ -6564,7 +6625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let snap = self.snapshot(for: .image)
             var out: [NSMenuItem] = []
 
-            out.append(submenuItem("Model  ·  \(modelShortName())", items: modelItems()))
+            out.append(submenuItem("Model  ·  \(modelShortName())", items: modelItems(tab: .image)))
             out += lifecycleItems(tab: .image, policy: policy, snap: snap)
 
             // **图像引擎切换**单独一项，位置在 Settings 之前：它是「选哪个引擎」，
@@ -6762,7 +6823,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let s = slotFor(tab)
         let st = status(of: tab)
         if isStopping(tab) {
-            return s.engine == .mfluxible ? "stopping…" : "stopping (flushing SSD cache…)"
+            switch s.engine {
+            case .mfluxible, .sdcpp:   return "stopping…"
+            case .splash, .mlx, .vmlx: return "stopping (flushing SSD cache…)"
+            }
         }
         if Service.paused(s) { return "paused (frozen, memory still held)" }
         if st.up {
@@ -6779,9 +6843,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if Service.managed(s) || isStarting(tab) {
             // 首次加载要下权重 + 写 q8 量化缓存（分钟级），期间端口根本还没绑上，
             // /health 不可达。文案必须说清"在加载、要等几分钟"，而不是套用 LLM 的秒级预期。
-            return s.engine == .mfluxible
-                ? "starting (loading model, may take minutes)"
-                : "starting (waiting for model)"
+            // sd.cpp 是 C++ 同步加载实体权重文件，没有下载/量化步骤，但确实在加载权重。
+            switch s.engine {
+            case .mfluxible:           return "starting (loading model, may take minutes)"
+            case .sdcpp:               return "starting (loading weights…)"
+            case .splash, .mlx, .vmlx: return "starting (waiting for model)"
+            }
         }
         return "stopped"
     }
@@ -7262,14 +7329,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     ///
     /// splash / mfluxible **不分组**：它们各自只服务一种模型（splash 只跑文本，
     /// mfluxible 只跑图像），加分组标题只是白占一行、还会改动既有菜单布局。
-    private func modelItems() -> [NSMenuItem] {
+    ///
+    /// - Parameter tab: 这份条目归属的页签。**必须显式传入**，不能从 `activeEngine`
+    ///   反推：页签归属是编译期已知的事实，而「图像引擎」不止一个
+    ///   （mfluxible / sdcpp），`activeEngine != .mfluxible` 这种反推会把 sd.cpp
+    ///   误判成 Chat —— 于是 Image ▸ Model 的条目挂上 `pickChatModel`，
+    ///   点一下就写脏 `cfg.model`（详见 pickModelIn / setCurrentModel）。
+    private func modelItems(tab: Tab) -> [NSMenuItem] {
         // .other（embedding/vision/audio/text）不进任何一组：两个 LLM 引擎都服务不了它们，
         // 列出来等于让用户选到一个起不来的服务（与上一版 TYPE 白名单同一立场）。
         let entries = installedModels()
 
-        // 本函数一定是在 `withTab(tab)` 里被调用的（见 buildChatSubmenu / buildImageSubmenu），
-        // 所以 activeEngine 就是这一侧的引擎；selector 也随之固定到同一侧。
-        let isChat = (activeEngine != .mfluxible)
+        // selector 随页签固定到同一侧。判据与 lifecycleItems / openSubmenu 同款
+        // （`let isChat = (tab == .chat)`）：两处一旦分叉，就会出现「Image 的菜单项
+        // 调 Chat 的动作」这类错配。
+        let isChat = (tab == .chat)
         let pickSel = isChat ? #selector(pickChatModel(_:)) : #selector(pickImageModel(_:))
         let customSel = isChat ? #selector(pickChatCustomModel) : #selector(pickImageCustomModel)
 
@@ -9054,7 +9128,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         //
         // 这一行不改配置、不触发下载，纯粹保证「当前项可见且可勾选」。空串跳过
         //（未设置模型时不制造幻影条目）。image 侧无此需求：它的清单源自当前模型目录。
-        if !cfg.model.isEmpty { out.insert(cfg.model) }
+        //
+        // 形态守卫（与 vmlxInstalledModels 的 configured 守卫同款）：splash 的模型 id
+        // 是 owner/name，必含 "/" 且不以 "/" 开头（绝对路径不是合法的 splash 模型 id）。
+        // 没有它会怎样：cfg.model 一旦被写脏（历史 bug —— Image 的条目误绑
+        // pickChatModel，把扩散模型文件名写进了这里），这条兜底会把脏值照原样塞进
+        // Chat 菜单，制造一个点了就错的幻影条目。
+        if cfg.model.contains("/"), !cfg.model.hasPrefix("/") { out.insert(cfg.model) }
 
         // 只列本机真实存在的模型：除「当前正在用的那一个」外不设兜底清单。
         // 扫盘为空且当前模型也为空时返回空，由 modelItems 展示 "(no downloaded models)"。
@@ -10458,6 +10538,17 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
             } else {
                 print("image:     loading model… (downloading / quantizing)")
             }
+        } else if s.engine == .sdcpp {
+            // sd.cpp 没有 tok/s / accept 语义：一次只加载一套权重，起来即就绪。
+            // 报"加载了什么 + 采样档 + 内存"，与 speedLineText 的 sdcpp 分支同口径。
+            let name = cfg.sdcpp.modelPath.isEmpty
+                ? "—"
+                : URL(fileURLWithPath: cfg.sdcpp.modelPath).lastPathComponent
+            let preset = cfg.sdcpp.usesTurboPreset ? "turbo · 8 steps"
+                       : cfg.sdcpp.hasSigmaOverride ? "custom sigmas"
+                       : "\(cfg.sdcpp.steps) steps"
+            print(String(format: "image:     %@ · %@ · cfg %@ · memory %.1f GB",
+                         name, preset, cfg.sdcpp.cfgScale, st.residentGB))
         } else if s.engine == .mlx {
             if st.metricsAvailable {
                 // 注意：CLI 每次都是新进程，没有上一次采样做基线，
@@ -10794,10 +10885,18 @@ func runCLI(_ argv: [String]) -> Bool {
         print("adopt:       \(adopted ? "ADDED a profile for the current model (in memory)" : "already present (no-op)")")
         print("fields(before): \(profileLine(beforeProfile))")
         if let t = setModelTarget {
+            let before = cfg.model
             let applied = cfg.selectModel(t)
             cfg.save()
             print("switch:      \(cfg.model)")
-            print("profile:     \(applied ? "applied" : "NOT found -> local paths cleared")")
+            // selectModel 返回值只有 false 两种含义，必须分开报告：形态防线拒绝时
+            // 配置**没有被改动**，说成 "local paths cleared" 是假话（实测这条误导
+            // 会让人以为模型被换掉了）。判据用 cfg.model 是否真的变了。
+            if cfg.model == before && t != before {
+                print("profile:     REJECTED (not an owner/name id) -> config unchanged")
+            } else {
+                print("profile:     \(applied ? "applied" : "NOT found -> local paths cleared")")
+            }
             print("fields(after):  \(profileLine(cfg.snapshotModelProfile()))")
         }
         print("profiles (\(cfg.profiles.count)):")
@@ -10849,10 +10948,15 @@ func runCLI(_ argv: [String]) -> Bool {
             }
         }
     case "--rate":
-        // 图像引擎没有 tok/s 语义，速率调试不适用（也不该向它发 chat 请求）
-        if activeEngine == .mfluxible {
-            print("--rate 不适用于图像引擎（mfluxible）：无 tok/s 指标，状态请看 --status 的 image 行")
+        // 图像引擎没有 tok/s 语义，速率调试不适用（也不该向它发 chat 请求）。
+        // 必须穷举两个图像引擎：sd-server 的 1234 端口上根本没有
+        // /v1/chat/completions 端点，漏掉 sdcpp 会拿一个不存在的端点去轮询。
+        switch activeEngine {
+        case .mfluxible, .sdcpp:
+            print("--rate 不适用于图像引擎（\(activeEngine.displayName)）：无 tok/s 指标，状态请看 --status 的 image 行")
             return true
+        case .splash, .mlx, .vmlx:
+            break
         }
         // 调试验证用：在**单个进程**里跑真实的 status() 轮询，并同时发一次生成，
         // 打印每次算出的 tps。菜单栏的速率逻辑必须跨调用才有基线，
@@ -10900,6 +11004,16 @@ func runCLI(_ argv: [String]) -> Bool {
             for r in m.rejectedMlxLimits {
                 print("  ❌ ignored invalid \(r.field)=\(r.value) — expected \(r.expect)")
             }
+        } else if activeEngine == .sdcpp {
+            // sd.cpp 没有"LLM 门控参数"这套语义：它的参数集合与 chat 完全不相交
+            // （--diffusion-model / --vae / --llm / --steps …），拿 kGatedParams 去查
+            // 只会把 LLM 专属 flag 全报成 ❌（实测 44 行假阴性）。这里只说明当前配置。
+            print("gating:  (不适用 —— sd.cpp 的参数集合与 chat 不相交，无 serve flag 门控)")
+            let sd = cfg.sdcpp
+            print("  diffusion model: \(sd.modelPath.isEmpty ? "(not set)" : sd.modelPath)")
+            print("  vae:             \(sd.vaePath.isEmpty ? "(not set)" : sd.vaePath)")
+            print("  text encoder:    \(sd.llmPath.isEmpty ? "(not set)" : sd.llmPath)")
+            print("  lora dir:        \(sd.loraDir.isEmpty ? "(not set)" : sd.loraDir)")
         } else {
             for p in (activeEngine == .mlx ? kMlxGatedParams : kGatedParams) {
                 print("  \(Service.flagAvailable(p.flag) ? "✅" : "❌") \(p.flag)")
