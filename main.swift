@@ -6582,6 +6582,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// 状态短标签（和版本号拼在同一行，所以不重复图标之外的信息）
     ///
+    /// 引擎进程已死但 pidfile 还留着的判据。
+    ///
+    /// splash 是两层结构：wrapper(python server.server) + 引擎子进程(splash serve-native)。
+    /// 子进程崩溃后 wrapper 可能仍在，pidfile 记的是 wrapper 的 pid，于是 Service.managed()
+    /// 依旧为 true，但 HTTP 已经不通。此时若把"HTTP 不通 + managed"一律解释成 starting，
+    /// 菜单就会永远卡在 `starting (waiting for model)`，用户根本看不出服务已经挂了
+    /// （实测 2026-12-08：pid 79774 serve-native 已死，菜单仍报 waiting for model）。
+    ///
+    /// 唯一的例外是 App 自己正在启动流程中（isStarting）：首次加载要下权重 + 写量化缓存，
+    /// 端口还没绑、/health 也不通，但那确实是在启动，不能误判成已挂。
+    private func engineExited(for tab: Tab) -> Bool {
+        !isStarting(tab) && !status(of: tab).up && Service.managed(slotFor(tab))
+    }
+
     /// 参数化为「指定页签」：双引擎并行后菜单要同时显示两侧状态，而菜单栏图标
     /// 只看激活侧，两者都要这个函数，所以页签由调用方给。
     private func stateLabel(for tab: Tab) -> String {
@@ -6600,6 +6614,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             }
             return Service.managed(s) ? "running (managed)" : "running (external)"
         }
+        // managed 只说明 pidfile 里的进程还活着，不等于服务可用；先排除"引擎已挂"。
+        if engineExited(for: tab) { return "stopped (engine exited)" }
         if Service.managed(s) || isStarting(tab) {
             // 首次加载要下权重 + 写 q8 量化缓存（分钟级），期间端口根本还没绑上，
             // /health 不可达。文案必须说清"在加载、要等几分钟"，而不是套用 LLM 的秒级预期。
@@ -6616,6 +6632,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if isStopping(tab) { return .systemOrange }
         if Service.paused(slotFor(tab)) { return .systemOrange }
         if status(of: tab).up { return .systemGreen }
+        // 引擎已挂：不能因 pidfile 还在就涂琥珀色（那会让图标和文字各说一套）。
+        if engineExited(for: tab) { return .tertiaryLabelColor }
         if Service.managed(slotFor(tab)) || isStarting(tab) { return .systemOrange }
         return .tertiaryLabelColor
     }
@@ -6680,6 +6698,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if isStopping(tab) { name = "menubar_paused" }        // 停机中：琥珀色过渡态
         else if Service.paused(slotFor(tab)) { name = "menubar_paused" }
         else if status(of: tab).up { name = "menubar_running" }
+        // 引擎已挂（pidfile 在但 HTTP 不通、且不在启动流程）：必须画成停止态，
+        // 否则菜单栏一直琥珀色，用户以为还在等模型加载。
+        else if engineExited(for: tab) { name = "menubar_stopped" }
         else if Service.managed(slotFor(tab)) || isStarting(tab) { name = "menubar_paused" }   // 启动中：琥珀色过渡态
         else { name = "menubar_stopped" }
 
@@ -9295,9 +9316,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagSdCppMaxPending: cfg.sdcpp.maxPendingJobs = v
         // --mmap 是 Bool 字段，boolItems 的 representedObject 是 "on"/"off"，这里还原
         case kTagSdCppMmap:       cfg.sdcpp.mmap = (v == "on")
-        // 图像引擎切换：两个 tag 写同一个字段，值来自 representedObject
-        case kTagImageEngineMflux: cfg.imageEngine = .mfluxible
-        case kTagImageEngineSdcpp: cfg.imageEngine = .sdcpp
+        // 图像引擎切换：两个 tag 写同一个字段，值来自 representedObject。
+        //
+        // 必须先停掉**旧**引擎再改字段：这是 pickValue 里唯一一个「会改变 slot 身份」
+        // 的选项。其余选项改的是同一 slot 的参数，askRestart 用改后的 cfg 查 slot 仍然
+        // 查得到正在跑的服务；但引擎一换，slotFor(.image) 立刻指向新引擎（新端口、
+        // 新 pidfile），askRestart 的 guard 探不到旧服务，连重启弹窗都不弹，旧进程
+        // 就偷偷残留了（实测 2026-12-08：sdcpp 在 1234 跑着，切到 mfluxible 后没被杀）。
+        //
+        // 所以这里显式按旧 cfg.imageEngine 构造旧 slot 并同步停掉，再往下走统一的
+        // cfg.save() + askRestart。askRestart 此时对新 slot 探不到服务会直接 return，
+        // 正是我们要的 —— 旧引擎已停，新引擎本就该由用户按需启动。
+        case kTagImageEngineMflux, kTagImageEngineSdcpp:
+            let oldEngine = cfg.imageEngine
+            if oldEngine != (v == "sdcpp" ? Engine.sdcpp : .mfluxible) {
+                let oldSlot = EngineSlot(
+                    tab: .image,
+                    engine: oldEngine,
+                    port: oldEngine == .sdcpp
+                        ? (cfg.sdcpp.port.isEmpty ? Engine.sdcpp.defaultPort : cfg.sdcpp.port)
+                        : (cfg.mfluxible.port.isEmpty ? Engine.mfluxible.defaultPort : cfg.mfluxible.port),
+                    modelDirOverride: oldEngine == .sdcpp ? cfg.sdcpp.modelPath : "")
+                let msg = Service.stop(cfg: cfg, oldSlot)
+                print("[Splash-MLX] image engine switch: stopped old \(oldEngine.rawValue) — \(msg)")
+            }
+            cfg.imageEngine = (v == "sdcpp") ? .sdcpp : .mfluxible
         // ── vMLX（写入 cfg.vmlx，与上面两套完全隔离）
         case kTagVmlxPort:            cfg.vmlx.port = v
         case kTagVmlxHost:            cfg.vmlx.host = v
@@ -10140,7 +10183,9 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
     // 版本号探测要跑对应引擎的二进制，走 slot 版本（内部切上下文 + 按引擎分键缓存）
     let runVer = Service.runningVersion(s) ?? "—"
     let instVer = Service.installedVersion(s) ?? "—"
-    print("engine:    \(s.engine.displayName) · running \(runVer) · installed \(instVer)")
+    // 状态必须以 HTTP 探测为准，不能硬编码 running：引擎子进程崩溃后 wrapper 仍在、
+    // pidfile 不清，旧写法会和下面 state: stopped 自相矛盾（实测 2026-12-08）。
+    print("engine:    \(s.engine.displayName) · \(st.up ? "running" : "stopped") \(runVer) · installed \(instVer)")
     print("model:     \(s.model(in: cfg))")
     print("port:      \(s.port)")
     print("pidfile:   \(s.pidURL.path)")
