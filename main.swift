@@ -1607,7 +1607,7 @@ private var hfHubDir: URL {
 /// 判定依据（真机包实测）：图像包根目录必有 model_index.json，JSON 含 `_class_name`
 /// （如 "QwenImage21Pipeline"）及 transformer/vae/scheduler 等组件键；LLM chat 包只有
 /// config.json（model_type / architectures），不会有 model_index.json。
-/// LLM 侧三处扫描（mlx list 兜底 / splash 托管目录 / HF 缓存）共用这一份真相，
+/// LLM 侧四处扫描（mlx list 兜底 / splash 托管目录 / 统一模型库根 / HF 缓存）共用这一份真相，
 /// 防止图像权重（如 Qwen/Qwen-Image-2.1）泄漏进 chat 模型菜单。
 /// mfluxible 图像引擎自己的探测**不走这里**——它列图像包是正确行为。
 ///
@@ -1619,6 +1619,166 @@ private func isDiffusionPipelinePackage(at dir: URL) -> Bool {
           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let cls = root["_class_name"] as? String, !cls.isEmpty else { return false }
     return true
+}
+
+/// 目录是否为 **splash 引擎可独立服务的模型包** —— Model 菜单收录的唯一判据。
+///
+/// 为什么需要它：既有的 `isDiffusionPipelinePackage` 只拦图像扩散包，而用户把统一模型根
+/// （`~/Models`，布局是 `<org>/<name>/`）设成模型目录时，扫盘会把四类**不是模型**的东西
+/// 一并列进菜单，用户选中它们只会起不来服务：
+///   ① 图像扩散包（`Qwen/Qwen-Image-2.1`）：归 mfluxible 图像引擎，不该进 splash 菜单；
+///   ② HF 缓存容器（`hf-hub/models--Qwen--Qwen-Image-2.1`，只有 refs/ + snapshots/）：
+///      真实权重在快照子目录里，容器自身没有可加载载荷；且 HF 缓存布局由第 2 步
+///      （`models--<owner>--<name>`）专门解析（还要进快照判 `isVmlxNativePackage`），
+///      在这里再收一次只会得到一条加载不了的条目；
+///   ③ 草稿头 / 投机解码头（`RadixArk/Qwen4-35B-A3B-Dflash2`）：由引擎自动搭配目标模型
+///      使用，本身不是可独立服务的目标模型，正经入口是 `cfg.draftModel`（Custom draft model）；
+///   ④ 组件目录 / 空目录（`KasugaiSakura/text_encoders` 只有一份 .safetensors 且无
+///      config.json、`hf-hub/blobs` 空目录）：拿不到完整模型载荷。
+///
+/// **草稿头按名过滤、不限定 owner**：旧逻辑只处理 `incoai/*-DFlash2`，但草稿头在任何 owner
+/// 下都不是可服务目标 —— `RadixArk/Qwen4-35B-A3B-Dflash2` 就是实测反例。
+/// 只匹配条目**名**、绝不递归内容：`dealignai/...-GGUF` 里带一个 `dflash2` **子目录**
+/// （引擎自己搭配的草稿头就放在那儿），递归判定会把真模型误杀。
+/// 三种写法都认：家族名里的 `dflash2`、`-draft` 后缀、`draft-` / `draft_` 前缀 ——
+/// 前缀**必须带分隔符**，否则 `draftsman-model` / `drafting` / `drafter-x` 这类合法模型
+/// 会被误杀（`draft-qwen-1b` 仍拦住）。判定集中在 `isDraftHeadEntryName`。
+///
+/// **HF 缓存的调用纪律**：对 `models--<owner>--<name>` **容器目录**不要整体调本函数 ——
+/// 容器名会命中规则②的 `models--` 前缀判定（整份缓存列表被清空，QA 已实证），容器自身
+/// 也没有载荷。调用方必须传快照目录（`hfCacheSnapshot`）并传**剥离前缀后的真实名**；
+/// 名字类规则可以直接用 `isDraftHeadEntryName` 判容器名（容器名就是真实模型名，
+/// 且不依赖 `refs/main` —— 只落了 snapshots、没写 refs/main 的条目也要拦住）。
+///
+/// **fail-open 纪律**（与 `packBadge` / `modelCaps` 一致）：目录读不到 / IO 失败一律返回 true
+/// （保留列出）。读不到不等于「确认没有模型文件」，不能因为一次权限失败就把模型从菜单里
+/// 抹掉 —— 让用户彻底选不到自己下好的包，比多列一个垃圾条目严重得多。
+private func isServableSplashPackage(at dir: URL, entryName: String) -> Bool {
+    let fm = FileManager.default
+
+    // ① 图像扩散包：复用 isDiffusionPipelinePackage，本文件对「是不是 diffusers 包」
+    //    只有一份真相（isImageModelPackage / packBadge 也走它），绝不另造第二份判定。
+    if isDiffusionPipelinePackage(at: dir) { return false }
+
+    let lowerName = entryName.lowercased()
+
+    // ② HF 缓存容器：真实权重在 snapshots/<rev>/ 里，容器目录自身无载荷。
+    //    名字前缀是结构性证据（huggingface_hub 的固定命名），snapshots/refs 是内容证据，
+    //    两者任一成立即排除。refs 存在但 snapshots 缺失也排除：那说明条目没下完。
+    if lowerName.hasPrefix("models--") { return false }
+    var isDir: ObjCBool = false
+    for sub in ["snapshots", "refs"] {
+        let subURL = dir.appendingPathComponent(sub)
+        if fm.fileExists(atPath: subURL.path, isDirectory: &isDir), isDir.boolValue { return false }
+    }
+
+    // ③ 草稿头 / 投机解码头：按条目名判定（任意 owner，不比 owner）。判定集中在
+    //    isDraftHeadEntryName —— HF 缓存路径也复用它，单一真相。
+    if isDraftHeadEntryName(entryName) { return false }
+
+    // ④ 无模型载荷：要枚举根目录内容，读不到就 fail-open 保留（见函数头纪律）。
+    //    这里返回 true 而非 false：一次 IO 失败不等于「确认空目录」。
+    guard let entries = try? fm.contentsOfDirectory(atPath: dir.path) else { return true }
+    let lowered = entries.map { $0.lowercased() }
+    // GGUF 必须是**常规文件**、且不是 mmproj：投影器（`mmproj-BF16.gguf`）不是模型，
+    // 只放投影器的目录过去会被当成模型列出来；而名叫 `fake.gguf` 的**目录**只看后缀
+    // 也会命中 —— 两条都是 QA 实测出来的漏网。
+    let hasGGUF = entries.contains { raw in
+        let l = raw.lowercased()
+        guard l.hasSuffix(".gguf"), !l.hasPrefix("mmproj") else { return false }
+        return isRegularFile(at: dir.appendingPathComponent(raw))
+    }
+    let hasConfig      = lowered.contains { $0 == "config.json" }
+    let hasSafetensors = lowered.contains { $0.hasSuffix(".safetensors") }
+    // 部分 mlx 量化包用 .npz 权重（无 safetensors）：与 safetensors 同等地位，
+    // 否则会被当空包隐藏。
+    let hasNPZ         = lowered.contains { $0.hasSuffix(".npz") }
+    // Splash 自有布局（*-Splash 包）用 layout.json / manifest.json 声明分片，
+    // 根目录既无 GGUF 也无 config.json —— 不认这一条会把它们当空包误杀。
+    let hasSplashLayout = lowered.contains { $0 == "layout.json" || $0 == "manifest.json" }
+
+    // 三种可独立服务的形态任一成立即保留：
+    //   GGUF 单文件 / 分片、mlx-serve 原生包（config.json + 权重）、Splash 自有布局。
+    // 「只有权重没有 config.json」是组件目录（text_encoder / vae）的特征，
+    // 单独一份权重文件不构成可加载的模型包。
+    return hasGGUF || (hasConfig && (hasSafetensors || hasNPZ)) || hasSplashLayout
+}
+
+/// 草稿头 / 投机解码头**按条目名**的判定（任意 owner，不比 owner）。
+///
+/// 抽成独立函数是因为它有两类调用者：`isServableSplashPackage` 的规则③，以及 HF 缓存
+/// 路径 —— 后者的容器目录名是 `models--<owner>--<name>`，不能整体喂给
+/// `isServableSplashPackage`（会命中 `models--` 前缀规则误杀），但**名字**恰恰是容器
+/// 目录唯一能提供的可靠证据，所以单独复用它。
+///
+/// 三种写法都要认：家族名里的 `dflash2`、`-draft` 精确后缀、`draft-` / `draft_` 前缀。
+/// 前缀必须带分隔符：`draftsman-model` / `drafting` / `drafter-x` 都是合法模型名，裸
+/// `hasPrefix("draft")` 会把它们误杀（`draft-qwen-1b` 仍被拦住）。反向也一样 ——
+/// `-draft` 用精确后缀匹配，`something-drafter` 不受影响。
+private func isDraftHeadEntryName(_ entryName: String) -> Bool {
+    let lowerName = entryName.lowercased()
+    if lowerName.contains("dflash2") { return true }
+    if lowerName.hasSuffix("-draft") { return true }
+    if lowerName.hasPrefix("draft-") || lowerName.hasPrefix("draft_") { return true }
+    return false
+}
+
+/// 是否为 **常规文件**（跟随软链：HF 快照里的权重是指向 blobs 的软链，必须算文件）。
+/// 用途：`hasGGUF` 不能只看后缀 —— 名叫 `fake.gguf` 的**目录**会命中。
+///
+/// **为什么不用 `resourceValues(.isRegularFileKey)`**：它是 `lstat` 语义、**不解析软链**，
+/// 对指向真文件的软链返回 false。而 HF 仓库（`snapshots/<rev>/` 里全是 `lrwxr-xr-x`
+/// 指向 `blobs/`）和用户手工搭的软链布局（`~/Models/<owner>/<pkg>/model.gguf -> ../../.blobs/x`）
+/// 里权重都是软链 —— 用它会让「只有 GGUF 载荷的包」被整包判成不可服务而静默丢弃。
+/// 这个函数存在的唯一理由就是处理这种布局，注释这行防止后人把它"优化"回 lstat 语义。
+///
+/// **为什么不用 `resolvingSymlinksInPath()`**：多一次路径解析；且它会把 `/tmp`
+/// 改写成 `/private/tmp` 之类的真实路径，将来若有人拿返回值做路径比较会踩坑。
+/// `fileExists` 本身已是 `stat` 语义（跟随软链），一次调用就够，不必再解析一次。
+///
+/// 行为矩阵（实测 7 个用例，含 QA 夹具与 `/tmp` 独立工装双向验证）：
+///   软链 → 真文件 = true；悬空软链 = false（跟随失败）；真目录 = false；
+///   软链 → 目录 = false（`isDirectory` 出参同样跟随软链）；
+///   名为 `fake.gguf` 的**目录** = false（`hasGGUF` 的既有陷阱，不能被后缀骗过）；
+///   悬空软链 → 目录 = false。
+/// 读不到属性返回 false（此时条目已被枚举出来，属性读取失败属异常，宁可不认它）。
+private func isRegularFile(at url: URL) -> Bool {
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return false }
+    return !isDir.boolValue
+}
+
+/// 是否为 **vMLX 原生包**（JANG 量化包 / vMLX 定制包）。
+///
+/// 判据：包根带 `jang_config.json`（JANG 的采样/思考/上下文预设）
+/// 或 `vmlx_mtp_tuning.json`（原生 MTP 调参档）。这两个文件属 vMLX / JANG
+/// 生态专有，通用 mlx-community 包与 splash 包都没有 —— 真机实测
+/// `~/Models` 下 6 个实体包 + 5 个 HF 缓存包里**只有 Ornith 命中**。
+///
+/// **为什么放在文件作用域**：它有两个调用面 —— vMLX 菜单（AppDelegate 方法体）与
+/// 顶层的 `--models` 诊断分支。后者在 AppDelegate 之外，够不到 `private` 成员
+/// （`isServableSplashPackage` / `isDiffusionHFCacheEntry` 本来就是自由函数，正是这个原因）；
+/// 而「诊断与菜单必须是同一份真相」是这条判定存在的意义，所以两侧共用同一份实现。
+private func isVmlxNativePackageDir(_ dir: URL) -> Bool {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: dir.appendingPathComponent("jang_config.json").path) { return true }
+    if fm.fileExists(atPath: dir.appendingPathComponent("vmlx_mtp_tuning.json").path) { return true }
+    return false
+}
+
+/// HF 缓存条目 → 当前快照目录（`refs/main` 指向的那份）。读不到返回 nil。
+/// 与 `VmlxConfig.resolvedModelArg` 同一套解析规则（refs/main 必须 trim）。
+/// 文件作用域的理由同上（菜单与 `--models` 诊断共用）。
+private func hfCacheSnapshotDir(_ entryDir: URL) -> URL? {
+    let refs = entryDir.appendingPathComponent("refs/main")
+    guard let commit = (try? String(contentsOfFile: refs.path))?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+          !commit.isEmpty else { return nil }
+    let snap = entryDir.appendingPathComponent("snapshots").appendingPathComponent(commit)
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: snap.path, isDirectory: &isDir),
+          isDir.boolValue else { return nil }
+    return snap
 }
 
 /// HF 缓存条目目录（models--<owner>--<name>）是否为图像扩散包。
@@ -7024,12 +7184,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// 当前引擎选中模型包的磁盘路径（模型部件探测用）。
-    /// Splash 包在 <splashModelsDir>/<org>/<repo>（与 templateEffortDefaultHint 同一路径规则）；
-    /// mlx 侧走 resolvedModelPath。探不到时 modelCaps 按 fail-open 处理。
+    /// splash 侧优先取 `serveModelDir`（= 引擎的 `--model-dir`，权威来源），没配才退回
+    /// `<splashModelsDir>/<org>/<repo>` 拼接；mlx 侧走 resolvedModelPath。
+    /// 探不到时 modelCaps 按 fail-open 处理。
     private var currentModelPackPath: String {
         switch activeEngine {
-        // engineModelsDir 已含"手动指定目录"的覆盖语义，与模型发现同源
-        case .splash: return engineModelsDir.appendingPathComponent(cfg.model).path
+        // serveModelDir 就是传给引擎 `--model-dir` 的那个路径（见 Config.serveArguments），
+        // 它是"这个模型到底是什么"的**权威来源**；engineModelsDir 只是"模型发现目录"
+        // （扫描 / Open models folder 用，见其定义处的注释），模型放在外部模型库时两者
+        // 并不重合 —— 拿发现目录拼 cfg.model 会拼出一个**根本不存在**的路径
+        //（实测：serveModelDir = ~/Models/dealignai/Qwen4-…-GGUF，engineModelsDir =
+        //  ~/Library/Application Support/Splash/models，拼出来没有这个目录），
+        // 于是 modelCaps 抓到空气、对真实模型返回全 false 的 caps，
+        // 把 gatedSubmenu 的模型能力门与 validateMenuItem 的 cap 门控一起误判成"不支持"。
+        case .splash:
+            if !cfg.serveModelDir.isEmpty { return cfg.serveModelDir }
+            // 没配 serveModelDir（走 Hub / App 托管包）时才退回发现目录拼接
+            return engineModelsDir.appendingPathComponent(cfg.model).path
         case .mlx:    return cfg.mlx.resolvedModelPath
         // 图像引擎没有本地模型包路径（按需下载到 HF 缓存）；返回空串 → modelCaps fail-open，
         // 且 mfluxible 菜单本来就不走模型部件门控
@@ -8541,24 +8712,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 用户会看到一堆「为别的引擎下的」模型。要跑非 JANG 包仍有
     /// 「Custom model (org/repo or path)…」入口，不会堵死。
     private func isVmlxNativePackage(at dir: URL) -> Bool {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: dir.appendingPathComponent("jang_config.json").path) { return true }
-        if fm.fileExists(atPath: dir.appendingPathComponent("vmlx_mtp_tuning.json").path) { return true }
-        return false
+        isVmlxNativePackageDir(dir)
     }
 
     /// HF 缓存条目 → 当前快照目录（`refs/main` 指向的那份）。读不到返回 nil。
     /// 与 `VmlxConfig.resolvedModelArg` 同一套解析规则（refs/main 必须 trim）。
     private func hfCacheSnapshot(_ entryDir: URL) -> URL? {
-        let refs = entryDir.appendingPathComponent("refs/main")
-        guard let commit = (try? String(contentsOfFile: refs.path))?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              !commit.isEmpty else { return nil }
-        let snap = entryDir.appendingPathComponent("snapshots").appendingPathComponent(commit)
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: snap.path, isDirectory: &isDir),
-              isDir.boolValue else { return nil }
-        return snap
+        hfCacheSnapshotDir(entryDir)
     }
 
     /// sd.cpp 的模型清单：模型目录下的 .gguf 文件（纯文件系统扫描，不 spawn 进程）。
@@ -8735,9 +8895,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
                 if let names = try? fm.contentsOfDirectory(atPath: dir.path) {
                     for name in names where !name.hasPrefix(".") {
-                        // 图像扩散包（model_index.json 含 _class_name）不进 LLM chat 菜单——
-                        // 图像权重也可能落进托管目录，与下面 HF 缓存泄漏同一根因、同一判定。
-                        if isDiffusionPipelinePackage(at: dir.appendingPathComponent(name)) { continue }
+                        // 与第 3 步一致：只收**目录**。把文件放进 <owner>/ 下（实测
+                        // KasugaiSakura/ 里就散落着 qwen-image-2.1-UC-Q5_K_M.gguf 与
+                        // *.safetensors）时，旧逻辑会把它们拼成 "owner/file.gguf" 当模型
+                        // 列出来 —— 一条永远起不来的幻影条目。splash 的可服务单元是包目录，
+                        // 不是裸文件。
+                        let pkg = dir.appendingPathComponent(name)
+                        var pkgIsDir: ObjCBool = false
+                        guard fm.fileExists(atPath: pkg.path, isDirectory: &pkgIsDir), pkgIsDir.boolValue
+                        else { continue }
+                        // 只收 splash 能独立服务的包（单一判据 isServableSplashPackage）：
+                        // 图像扩散包 / HF 缓存容器 / 草稿头 / 组件与空目录一律不进菜单。
+                        // 读不到目录内容时该判定 fail-open 保留，不误杀真模型。
+                        if !isServableSplashPackage(at: pkg, entryName: name) { continue }
                         out.insert("\(owner)/\(name)")
                     }
                 }
@@ -8760,6 +8930,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 // vMLX 原生包（如 JANG 量化）只在 vmlx 引擎下可用，未在 splash 转换过，
                 // 列进 splash 菜单只会误导；判定同样落在快照目录上，读不到则 fail-open 保留。
                 if let snap = hfCacheSnapshot(entry), isVmlxNativePackage(at: snap) { continue }
+                // 草稿头 / 投机解码头（`*-DFlash2`、`*-Draft`、`draft-*`）：**任意 owner**
+                // 都不是可独立服务的目标模型。先按容器名判 —— 容器名就是真实模型名，且这条
+                // 不依赖 `refs/main`（只落了 snapshots、没写 refs/main 的条目也要拦住）。
+                // 这是改动前 `incoai/*-DFlash2` 全局过滤的替代：旧逻辑只认一个 owner，
+                // 漏掉了 RadixArk / acme 这类别的 owner 的草稿头。
+                if isDraftHeadEntryName(name) { continue }
+                // 布局 / 载荷规则必须落在**快照目录**上：容器目录自身没有载荷，且 `e` 是
+                // `models--<owner>--<name>`，整体喂给 isServableSplashPackage 会命中规则②
+                // 的 `models--` 前缀判定，把整份 HF 缓存列表清空（QA 已实证）。
+                // 快照读不到（未下完 / 无 refs/main）→ fail-open 保留，不误杀。
+                if let snap = hfCacheSnapshot(entry),
+                   !isServableSplashPackage(at: snap, entryName: name) { continue }
                 out.insert("\(owner)/\(name)")
             }
         }
@@ -8777,7 +8959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 用「路径拼出的 id 是否等于 cfg.model」把布局校验住：若用户把包直接放在
         // /Users/mrt/Models 下（只有一级），拼出来的 owner 会是 "Models"，
         // 同级扫描就会把整个模型根当成一个 org 列出垃圾条目 —— 这种情况直接跳过
-        //（当前模型仍由下面第 4 步兜底，不会丢）。
+        //（当前模型仍由最后一步兜底，不会丢）。
         if !cfg.serveModelDir.isEmpty {
             let cur     = URL(fileURLWithPath: cfg.serveModelDir).standardizedFileURL
             let name    = cur.lastPathComponent
@@ -8790,30 +8972,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     var isDir: ObjCBool = false
                     guard fm.fileExists(atPath: pkg.path, isDirectory: &isDir), isDir.boolValue
                     else { continue }
-                    // 与第 1 步同一判定：图像扩散包不进 LLM chat 菜单
-                    if isDiffusionPipelinePackage(at: pkg) { continue }
+                    // 与第 1 步同一判据（单一真相）：只收 splash 能独立服务的包。
+                    if !isServableSplashPackage(at: pkg, entryName: s) { continue }
                     out.insert("\(owner)/\(s)")
                 }
             }
         }
 
-        // 过滤不可独立运行的包（只影响菜单显示，不删配置、不动缓存目录）：
-        //  1) incoai/*-Splash：Splash 1.3.1 起彻底不加载（官方 breaking change，
-        //     Config 解码层已把老配置迁移到 mlx-community 替代）。列出来会误导用户选中、
-        //     随后静默迁移到未下载的替代并触发下载。
-        //  2) incoai/*-DFlash2：投机解码的**草稿头**，由引擎自动搭配目标模型使用，
-        //     本身不是可独立运行的目标模型（家族表见 families.py：Qwen3.8-27B-DFlash2 /
-        //     Qwen3.6-35B-A3B-DFlash2 / Ornith-1.5-122B-DFlash2 / Flint-DFlash2 等皆是）。
-        //     cfg.draftModel 才是它的正经入口（Custom draft model），不该混进 Model 菜单。
-        // ID 均为 owner/name（目录名不含 "/"），前缀 + 后缀判定等价于 owner==incoai
-        // 且 name 以 -Splash / -DFlash2 结尾 —— 只排除这两类，其余一律保留（fail-open）。
-        out = out.filter { id in
-            guard id.hasPrefix("incoai/") else { return true }
-            return !(id.hasSuffix("-Splash") || id.hasSuffix("-DFlash2"))
-        }
-        // 4) 兜底：当前配置的模型**必须**在清单里。
+        // 4) 统一模型库根（`~/Models`）的两级 `<owner>/<name>` 布局。
         //
-        // 前三步都是「扫盘」。但当前模型的解析路径可能完全在扫盘范围外：
+        // **为什么需要第四个源**：上面三步各自只覆盖一个**特定**位置 —— 第 1 步是 App 托管
+        // 的单一 discovery 目录、第 2 步是 HF 缓存（`models--*` 容器）、第 3 步是**当前模型
+        // 所在 owner 的同级包**（只展开 `/Users/mrt/Models/dealignai/` 这一级）。而用户的
+        // 实体模型库是**跨 owner** 的：`~/Models/unsloth/Qwen4-35B-A3B-GGUF` 与
+        // `~/Models/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF` 同属一棵树，owner 却不同 ——
+        // 当前跑 dealignai 时第 3 步只展开 dealignai/，unsloth/ 下的包**永远不会**被看到，
+        // 用户明明下好了却选不到。这就是需要第四步的全部理由。
+        //
+        // **为什么扫 `~/Models` 是安全的**：它不是"任意目录"，而是 vMLX / sd.cpp 两个引擎
+        // 共用的统一模型库根（见 unifiedModelsRoot 的说明），里面摊着大量**不属于 splash**
+        // 的东西。之所以仍能安全枚举，是因为下面复用**唯一判据** isServableSplashPackage：
+        // 图像扩散包（Qwen/Qwen-Image-2.1）、HF 缓存容器（hf-hub/models--*）、草稿头
+        // （RadixArk/*-Dflash2）、组件目录（KasugaiSakura/text_encoders、vae）与空目录
+        // 全部由它挡住，这里**不新造任何判定**（单一真相原则）。
+        //
+        // **去重守卫**：用户完全可以把"手动指定模型目录"设成 `~/Models` 本身，那时第 1 步
+        // 已经枚举过同一棵树。`out` 是 Set 不会出错，但每多一层目录 IO 都白花，所以路径
+        // 相同就直接跳过。engineModelsDir 已内含 activeModelDirOverride 覆盖语义，直接比
+        // 它的 standardizedFileURL.path 即可（尾部斜杠 / `..` / 软链都能归一）。
+        if unifiedModelsRoot.standardizedFileURL.path
+            != engineModelsDir.standardizedFileURL.path,
+           let libOwners = try? fm.contentsOfDirectory(atPath: unifiedModelsRoot.path) {
+            for owner in libOwners where !owner.hasPrefix(".") {
+                let ownerDir = unifiedModelsRoot.appendingPathComponent(owner)
+                var isOwnerDir: ObjCBool = false
+                guard fm.fileExists(atPath: ownerDir.path, isDirectory: &isOwnerDir),
+                      isOwnerDir.boolValue else { continue }
+                // 读不到 owner 目录内容就跳过（不是"确认空目录"，但也没东西可列）
+                guard let libNames = try? fm.contentsOfDirectory(atPath: ownerDir.path)
+                else { continue }
+                for name in libNames where !name.hasPrefix(".") {
+                    // 与第 1 步同一理由：只收**目录**。`KasugaiSakura/` 下散落着
+                    // qwen-image-2.1-UC-Q5_K_M.gguf 与 *.safetensors，收裸文件会造出
+                    // 永远起不来的幻影条目 —— splash 的可服务单元是包目录，不是裸文件。
+                    let pkg = ownerDir.appendingPathComponent(name)
+                    var isPkgDir: ObjCBool = false
+                    guard fm.fileExists(atPath: pkg.path, isDirectory: &isPkgDir),
+                          isPkgDir.boolValue else { continue }
+                    // 与第 1 / 3 步同一判据（单一真相）：非 splash 可服务的包一律不进菜单。
+                    // 读不到目录内容时该判定 fail-open 保留，不误杀真模型。
+                    if !isServableSplashPackage(at: pkg, entryName: name) { continue }
+                    out.insert("\(owner)/\(name)")
+                }
+            }
+        }
+
+        // 过滤不可独立运行的包（只影响菜单显示，不删配置、不动缓存目录）：
+        //  1) *-Splash（**任意 owner**、大小写不敏感）：Splash 1.3.1 起彻底不加载
+        //     （官方 breaking change，Config 解码层已把老配置迁移到 mlx-community 替代）。
+        //     列出来会误导用户选中、随后静默迁移到未下载的替代并触发下载。
+        //     注意：这个排除**保留**是有意为之 —— 虽然 isServableSplashPackage 会因
+        //     layout.json 把它们判为「有载荷」而放行，但引擎已经不再加载这种格式，
+        //     能加载 ≠ 该列出。后缀判定必须小写化：全文件其它名字判定都走 lowercased()，
+        //     这里曾是唯一例外，`foo-splash` 会漏网。
+        //  2) 草稿头 / 投机解码头（*-DFlash2、*-Draft、draft-*）：**不在这里**判，统一由
+        //     isServableSplashPackage 的规则③（isDraftHeadEntryName）负责。四个扫盘来源
+        //     都调了它：第 1 步（App 托管包，直接传包目录）、第 3 步（外部模型库同级包）、
+        //     第 4 步（统一模型库根的跨 owner 实体包）、第 2 步（HF 缓存，传**快照目录** +
+        //     剥离前缀的真实名，容器目录不能直接用）。
+        // 其余一律保留（fail-open）。
+        out = out.filter { id in
+            let name = id.split(separator: "/").last.map(String.init) ?? id
+            return !name.lowercased().hasSuffix("-splash")
+        }
+        // 5) 兜底：当前配置的模型**必须**在清单里。
+        //
+        // 前四步都是「扫盘」。但当前模型的解析路径可能完全在扫盘范围外：
         // 托管目录被手动改过、包被移到别处、serveModelDir 指向一级目录（第 3 步跳过）……
         // 只要它不在清单里，Model 菜单就既显示不出勾选、也无法「取消重选」当前模型 ——
         // 用户看到的就是「选中之后再打开菜单，当前模型消失了」。
@@ -10413,14 +10647,21 @@ func runCLI(_ argv: [String]) -> Bool {
         // 调试验证用：看 Model 子菜单会列出哪些本地已有的包，以及它们来自哪个来源
         let fm = FileManager.default
         var hosted = Set<String>(), hf = Set<String>()
-        if let owners = try? fm.contentsOfDirectory(atPath: splashModelsDir.path) {
+        if let owners = try? fm.contentsOfDirectory(atPath: engineModelsDir.path) {
             for o in owners where !o.hasPrefix(".") {
-                let d = splashModelsDir.appendingPathComponent(o)
+                let d = engineModelsDir.appendingPathComponent(o)
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: d.path, isDirectory: &isDir), isDir.boolValue else { continue }
                 for n in (try? fm.contentsOfDirectory(atPath: d.path)) ?? [] where !n.hasPrefix(".") {
-                    // 与菜单扫描同一判定：图像扩散包不进 LLM 清单，保持诊断与菜单一致
-                    if isDiffusionPipelinePackage(at: d.appendingPathComponent(n)) { continue }
+                    // 与菜单扫描同一判定（单一真相 isServableSplashPackage），保持诊断与菜单一致：
+                    // 否则 `App-managed:` 会把菜单里已经不列出的垃圾条目照旧打出来 ——
+                    // 诊断视图与真实菜单两张皮，恰恰是最容易让人误判「修复没生效」的地方。
+                    // 与菜单的唯一差别：*-Splash 也照实打印（这里是诊断，不是可选项）。
+                    let pkg = d.appendingPathComponent(n)
+                    var pkgIsDir: ObjCBool = false
+                    guard fm.fileExists(atPath: pkg.path, isDirectory: &pkgIsDir), pkgIsDir.boolValue
+                    else { continue }
+                    if !isServableSplashPackage(at: pkg, entryName: n) { continue }
                     hosted.insert("\(o)/\(n)")
                 }
             }
@@ -10433,12 +10674,48 @@ func runCLI(_ argv: [String]) -> Bool {
                 let n = String(body[sep.upperBound...])
                 if o.isEmpty || n.isEmpty { continue }
                 // 与菜单扫描同一判定：进快照判包类型，图像扩散包不标记进 hf 集合
-                if isDiffusionHFCacheEntry(hfHubDir.appendingPathComponent(e)) { continue }
+                let entryDir = hfHubDir.appendingPathComponent(e)
+                if isDiffusionHFCacheEntry(entryDir) { continue }
+                // 与菜单第 2 步逐条对齐（单一真相）：vmlx 原生包 / 草稿头 / 快照载荷判定。
+                // 这里用文件作用域的 isVmlxNativePackageDir / hfCacheSnapshotDir —— 菜单侧
+                // 的同名 AppDelegate 方法只是它们的薄包装，两侧判定完全同源。
+                if let snap = hfCacheSnapshotDir(entryDir), isVmlxNativePackageDir(snap) { continue }
+                if isDraftHeadEntryName(n) { continue }
+                if let snap = hfCacheSnapshotDir(entryDir),
+                   !isServableSplashPackage(at: snap, entryName: n) { continue }
                 hf.insert("\(o)/\(n)")
             }
         }
+        // 与菜单第 4 步逐条对齐（单一真相）：统一模型库根（`~/Models`）的跨 owner 实体包。
+        // 菜单侧新增这个来源的理由见 splashInstalledModels 第 4 步的长注释；诊断这里必须
+        // **同一份逻辑、同一个去重守卫**，否则 `App-managed:` 会漏掉菜单里明明能选到的模型，
+        // 而「诊断与菜单同一份真相」正是这个分支存在的意义。
+        // 去重守卫同样按 standardizedFileURL.path 比对（engineModelsDir 已内含手动覆盖语义）。
+        // 注意：命中项并入 `hosted`（打印标签仍是 "App-managed:"，保持输出格式稳定）——
+        // 该集合的语义是「磁盘上扫到的实体包（第 1 步 + 第 4 步）」，不含 HF 缓存容器。
+        if unifiedModelsRoot.standardizedFileURL.path
+            != engineModelsDir.standardizedFileURL.path,
+           let libOwners = try? fm.contentsOfDirectory(atPath: unifiedModelsRoot.path) {
+            for o in libOwners where !o.hasPrefix(".") {
+                let ownerDir = unifiedModelsRoot.appendingPathComponent(o)
+                var isOwnerDir: ObjCBool = false
+                guard fm.fileExists(atPath: ownerDir.path, isDirectory: &isOwnerDir),
+                      isOwnerDir.boolValue else { continue }
+                guard let names = try? fm.contentsOfDirectory(atPath: ownerDir.path) else { continue }
+                for n in names where !n.hasPrefix(".") {
+                    // 只收目录（裸 .gguf / .safetensors 不是可服务单元），再用同一判据过滤。
+                    let pkg = ownerDir.appendingPathComponent(n)
+                    var pkgIsDir: ObjCBool = false
+                    guard fm.fileExists(atPath: pkg.path, isDirectory: &pkgIsDir), pkgIsDir.boolValue
+                    else { continue }
+                    if !isServableSplashPackage(at: pkg, entryName: n) { continue }
+                    hosted.insert("\(o)/\(n)")
+                }
+            }
+        }
         print("hf cache: \(hfHubDir.path)")
-        print("models dir: \(splashModelsDir.path)")
+        print("models dir: \(engineModelsDir.path)")
+        print("library dir: \(unifiedModelsRoot.path)")
         print("App-managed: \(hosted.isEmpty ? "(none)" : hosted.sorted().joined(separator: " "))")
         print("HF cache:    \(hf.isEmpty ? "(none)" : hf.sorted().joined(separator: " "))")
         let app = AppDelegate()
