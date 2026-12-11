@@ -18,6 +18,36 @@ RES_DIR="$APP_DIR/Contents/Resources"
 OBJ_DIR="$SRC_DIR/.build"
 SDK="$(xcrun --show-sdk-path)"
 
+# ── 构建锁：build.sh **不是并发安全的** ─────────────────────────────────────
+# [1/7] 的 `rm -rf "$OBJ_DIR" "$APP_DIR"` 之后是分步重建，两个 build.sh 同时跑时，
+# 后者会删掉前者刚产出的二进制。症状极具误导性、且完全不指向真实原因：
+#   · 脚本打印 `✅ Build complete`、exit 0
+#   · 但 Contents/MacOS/ 是空的、Contents/ 下没有 _CodeSignature
+#   · codesign -v 报 "bundle format unrecognized, invalid, or unsuitable"
+#   · 所有 CLI 返回 127
+# 2026-12-11 因为两人并行构建连踩两次，故加互斥。锁必须放在 [0/7] 之前 ——
+# [0/7] 会 pkill 正在跑的实例、杀掉托管引擎，同样是互斥资源。
+#
+# `mkdir` 是原子的（POSIX），macOS 不带 flock 命令，这是最省事的互斥手段。
+# 锁里记 pid 是为了处理 stale 锁：上次构建被 SIGKILL / 断电打断时会留下锁目录，
+# 若不做接管，**一次崩溃就永久锁死本地构建**，用户只能自己去 /tmp 里翻。
+LOCK="/tmp/splashmlx-build.lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+  holder=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+    echo "❌ another build.sh is already running (pid $holder)" >&2
+    echo "   lock: $LOCK — wait for it to finish, or 'kill $holder' first." >&2
+    echo "   (running two at once yields 'Build complete' with an empty MacOS/ dir)" >&2
+    exit 1
+  fi
+  echo "⚠ stale build lock from dead pid ${holder:-<unknown>} — taking it over" >&2
+  /bin/rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null || { echo "❌ cannot acquire $LOCK" >&2; exit 1; }
+fi
+echo $$ > "$LOCK/pid"
+# trap 用双引号让 $LOCK 立即展开：EXIT 触发时可能已进入别的上下文
+trap "/bin/rm -rf '$LOCK'" EXIT INT TERM
+
 # 先退掉正在运行的实例，再重建。
 # 原因：对一个**正在运行**的 .app 执行 rm -rf 时，macOS 会把整个 bundle 挪进废纸篓，
 # 而旧进程继续从废纸篓里那份二进制运行 —— 结果就是"代码改了、也重新构建了、菜单栏却毫无变化"，
