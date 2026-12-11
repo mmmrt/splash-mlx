@@ -6,8 +6,3 @@
 # 提交进来只会让仓库无限膨胀、且 diff 无法阅读。发布走 GitHub Releases 附件，
 # 不进版本库。如需长期保留某次发布包，用 release tag 关联附件而不是提交文件。
 dist/
-
-# vMLX 集成规格（393 行，起点 bd4bf1a）。该功能已落地 —— `grep -c 'case \.vmlx'`
-# 为 23（规格要求 ≥23），vmlx 已是 Chat 页签可选引擎。作为一次性实施规格不再进版本库；
-# 若要留档，应移入 docs/ 与 system_design.md、upgrade_design.md 并列。
-VMLX-INTEGRATION-SPEC.md
