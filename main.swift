@@ -1004,6 +1004,17 @@ private let kTagSdCppSigmas         = 154  // --sigmas（默认 turbo 预设，�
 private let kTagSdCppMmap           = 155  // --mmap（默认开，与 Qwen4 共存的关键）
 private let kTagSdCppMaxPending     = 156  // --max-pending-jobs
 
+/// sd.cpp commit 1f84309 新增的 4 项（tag 紧接着 156 往下排：157…160）。
+///
+/// ⚠ **这 4 个 tag 必须继续留在「sd.cpp 连续区间」里**：`tabForTag` 靠
+/// `kTagSdCppPort...kTagSdCppVaeTiling` 这个区间把它们判成 Image 页签。上界已同步
+/// 从 kTagSdCppMaxPending 抬到 kTagSdCppVaeTiling —— 漏改的后果不是编译错误，
+/// 而是改一项 sd.cpp 参数后 askRestart 去重启 67 GB 的 Chat 引擎（见那段注释）。
+private let kTagSdCppAttnType       = 157  // --attn-type（P0：flash 现在强制开，这里是唯一退路）
+private let kTagSdCppResidencyTTL   = 158  // --weight-residency-ttl（空闲多久卸载权重）
+private let kTagSdCppMaxRam         = 159  // --max-ram（权重缓冲区宿主内存上限，GiB）
+private let kTagSdCppVaeTiling      = 160  // --vae-tiling（VAE 空间分块，降内存峰值）
+
 /// **图像引擎切换**（mfluxible ↔ sd.cpp）。这是 Image 页签唯一的引擎选择入口，
 /// 与 Chat 侧的 `chatEngine` 对称。tag 193 / 194 与上面一段拉开距离，
 /// 是要表明它们不属于「某个引擎的参数」，而是「选哪个引擎」本身的动作。
@@ -3139,6 +3150,89 @@ struct SdCppConfig: Codable {
     /// `--backend`：后端分配。**默认 "te=cpu" 是崩溃规避的硬需求**，见结构体顶部说明。
     /// 留空 = 不传该 flag = 全走 Metal（在 M5 Max + macOS 27 上会段错误 EXIT=139）。
     var backendSpec: String = "te=cpu"
+    /// `--attn-type`：注意力类型选择。**默认留空 = 不传 = 引擎默认 `auto`**。
+    ///
+    /// 🔴 **这是 sd.cpp commit 1f84309 之后唯一没有退路的地方，必须露出。**
+    /// 新版把 `--fa` / `--diffusion-fa` 标成 deprecated，统一走 `--attn-type`；
+    /// 而在 Metal 上 `auto` 已经**强制开 flash**（实测启动日志
+    /// `flash attention auto: MTL0 -> on (Metal)`），也就是说旧注释里
+    /// 「`--diffusion-fa` 探测结果是 off、本机无收益」那条经验不再可达 ——
+    /// 用户没有任何办法关掉 flash。这里给一个 `off` 的出口。
+    ///
+    /// 取值（`--help` 原文 + 逐个实测过）：
+    /// - `auto`（引擎默认）/ `flash` / `off`
+    /// - `sage` / `int8`（别名 `i8`）/ `sol`：**仅 diffusion 模块**，
+    ///   不支持的层自动退回 flash。注意这三个在 Metal 上实测无收益，
+    ///   留着是因为在 CUDA 机器上才有意义（同一份 config.json 会被拷走）。
+    /// - 模块赋值：`auto,diffusion=sol,te=off`。合法模块名实测为
+    ///   `diffusion` / `dit` / `te` / `llm` / `text_encoder` / `text` /
+    ///   `vae` / `first_stage` / `controlnet` / `control_net` / `t5xxl` /
+    ///   `clip` / `t5` / `unet` / `vision` / `*` / `all`（写错模块名引擎
+    ///   会直接拒绝启动，所以 pickCustom 里做了白名单校验）。
+    /// - `on` **不是**合法值（那是 `--flash-attn` 的别名取值，不是 `--attn-type` 的）。
+    ///
+    /// 留空而不是写死 "auto"：引擎将来改默认值时能跟着走，且 config.json
+    /// 里"没设"与"设成 auto"这两种状态可区分。
+    ///
+    /// ⚠ **手改 config.json 时必须写成 JSON 字符串**：`"attnType": "off"`。
+    /// 写数字会被 Codable 静默回落到默认值（这里恰好也是空串，症状是"改了没生效"）。
+    /// 三个 String 字段同此纪律，见 `init(from decoder:)` 的 `try?` 兜底模式。
+    var attnType: String = ""
+
+    /// `--weight-residency-ttl <int>`：空闲多少秒后把模型组件从 RAM/VRAM 卸载。
+    /// `-1` = 禁用（引擎默认）、`0` = 立即卸载、正数 = 空闲秒数。
+    ///
+    /// 🔴 **默认给 300，而不是留空走引擎默认的 -1 —— 这是刻意的行为变更。**
+    /// 引擎默认 -1 意味着出完图权重一直占着内存不还。实测（M5 Max / Q5_K_M / 1024²）：
+    ///   出图峰值 2006 MB → 出图后 60 s 1313 MB → 闲置 260 s 后 1203 MB
+    /// 也就是闲置几分钟能还回约 500 MB。这与本 App「sd.cpp 与 67 GB 的 Qwen4
+    /// 并存」的核心诉求一致（见 `mmap` 字段），所以默认开 300 s。
+    /// 代价：闲置超过 5 分钟后第一次出图要多付一次权重重载（实测数秒）。
+    /// 觉得慢就在这里填 `-1` 退回旧行为，或填 `0` 让它出图即卸。
+    ///
+    /// 🔴 **手改 config.json 时必须写成 JSON 字符串**：`"weightResidencyTTL": "-1"`。
+    /// 写成数字 `-1`（不带引号）会让 `try? c.decode(String.self…)` 抛错并被静默
+    /// 吞掉，回落到默认值 300 —— 用户看到的症状是"我明明填了 -1，怎么还在卸载"，
+    /// 而没有任何报错提示。这是 Codable 的既有行为，不是本字段特有：
+    /// 整个 `SdCppConfig` 的 16 个老字段同样如此（`port: "1234"` 写 `1234` 也不生效）。
+    /// 菜单写入永远走字符串，所以正常使用不会踩到；只有手改 config 时要注意。
+    var weightResidencyTTL: String = "300"
+
+    /// `--max-ram <string>`：managed 权重缓冲区的宿主内存上限，单位 GiB。
+    /// `0` = 显式取消上限；**留空 = 不传 = 引擎自己决定**（这两者不等价）。
+    ///
+    /// 为什么默认留空：这是个"上限"，不是"配额"。填一个比模型小的值只会
+    /// 让权重放不进 RAM 缓冲区、退回更慢的路径；填大了又等于没设。
+    /// 它真正的用途是"跑多引擎时给 sd.cpp 一个硬顶"，属于按需调的手动旋钮。
+    ///
+    /// 引擎对非法值的报错时机很差：实测 `--max-ram abc` 能过 argparse，
+    /// 一路走到 `sd_ctx_create` 才报 `max_ram expects a nonnegative number of GiB`
+    /// 并退出 —— 那时 pidfile 已写好、菜单显示"启动中"。所以 pickCustom 里
+    /// 前置校验非负数字，不让非法值进 config.json。
+    ///
+    /// ⚠ **手改 config.json 时必须写成 JSON 字符串**：`"maxRam": "32.5"`。
+    /// 写数字 `32.5` 会被 Codable 静默回落到默认值（空串 = 不传），
+    /// 症状是"设了上限却没生效"。小数要保留，别写成整数。
+    var maxRam: String = ""
+
+    /// `--vae-tiling`：VAE 编解码走空间分块（默认 256×256 像素一块），降内存峰值。
+    ///
+    /// **默认 false（关闭）**，与 `mmap = true` 的方向刻意相反 —— 理由不同：
+    /// tiling 是画质有代价的省内存手段，不是免费的。实测 1024×1024 开着 tiling：
+    /// VAE decode 35.75 s、峰值 2006 MB。它降的是峰值，但 tile 边界会有轻微接缝，
+    /// 靠 `--vae-tile-overlap`（默认 0.5）缓解而无法完全消除。
+    ///
+    /// 所以定位是「大图 / 爆内存时的手动开关」，不是默认路径：
+    /// 出 2048² 以上、或与 Qwen4 同时跑被预检拦下时，再来这里打开。
+    /// 布尔 flag 与 `--mmap` 同一纪律：**true 才传，false 时什么都不传**
+    /// （引擎没有 `--no-vae-tiling`，传了 argparse 直接退出）。
+    ///
+    /// ⚠ **手改 config.json 时必须写成 JSON 布尔**：`"vaeTiling": true`。
+    /// 注意与上面三个 String 字段**方向相反** —— 这里写字符串 `"on"` / `"true"`
+    /// 会被 Codable 静默回落到默认值 false（症状是"开了却没生效"）。
+    /// 菜单侧存的是 "on"/"off" 两个 representedObject，那只是菜单的内部表示，
+    /// 落到 config.json 时由 Codable 编码成真正的 true/false。
+    var vaeTiling: Bool = false
     /// `--mmap`：用文件映射加载权重，不计入 GPU wired。
     ///
     /// 🔴 **默认 true，这是与 Qwen4 共存的第二个关键**。实测：
@@ -3151,7 +3245,9 @@ struct SdCppConfig: Codable {
 
     // ── 刻意不暴露、也不下发的高危项（写在代码里挡住，不让它们被误加）──────
     // --offload-to-cpu   ：实测内存 7.79 → 9.98 GB（+28%），权重被复制而非映射，纯亏。
-    // --diffusion-fa     ：实测 74.71 s vs 基线 73.67 s，且探测结果是 off（本机无收益）。
+    // --fa / --diffusion-fa：1f84309 起 deprecated（help 原文 "deprecated; use
+    //                      --attn-type flash" / "use --attn-type off,diffusion=flash"），
+    //                      新代码一律走 --attn-type，不再单独下发这两个拼写。
     // --disable-segmented-compute：段错误仍存在，不解决问题。
     // --t5xxl/--clip_l/--clip_g  ：SD1.5/SDXL 的编码器，Qwen-Image 走 --llm，传了会冲突。
     // --taesd/--control-net/--hires-*：另一套工作流，与文生图基础路径无关。
@@ -3183,6 +3279,10 @@ struct SdCppConfig: Codable {
         scheduler      = (try? c.decode(String.self, forKey: .scheduler)) ?? scheduler
         backendSpec    = (try? c.decode(String.self, forKey: .backendSpec)) ?? backendSpec
         mmap           = (try? c.decode(Bool.self, forKey: .mmap)) ?? mmap
+        attnType           = (try? c.decode(String.self, forKey: .attnType)) ?? attnType
+        weightResidencyTTL = (try? c.decode(String.self, forKey: .weightResidencyTTL)) ?? weightResidencyTTL
+        maxRam             = (try? c.decode(String.self, forKey: .maxRam)) ?? maxRam
+        vaeTiling          = (try? c.decode(Bool.self, forKey: .vaeTiling)) ?? vaeTiling
     }
 
     /// 三个组件是否都填了。缺任一则服务起不来（sd-server 会在加载阶段报错退出），
@@ -3249,6 +3349,24 @@ struct SdCppConfig: Codable {
         // 引擎没有 --no-mmap，传了会让 argparse 直接退出、服务起不来。
         if mmap { a += ["--mmap"] }
         if !apiKey.isEmpty      { a += ["--api-key", apiKey] }
+        // ── commit 1f84309 新增的 4 项 ────────────────────────────────────
+        // 顺序有意排在 --backend 之后：--attn-type 与 --backend 是同一层的
+        // 「模块分配」语义，放在一起读 argv 时能一眼看出各模块落在哪里。
+        //
+        // --attn-type 留空 = 不传 = 引擎默认 auto（Metal 上 auto 实测=flash）。
+        // **不在这里替用户填 "auto"**：填了会让 config.json 里"没设"这个状态消失，
+        // 而且引擎将来改默认值时我们会变成钉死旧行为。
+        if !attnType.isEmpty { a += ["--attn-type", attnType] }
+        // --weight-residency-ttl 接受 -1 / 0 / 正整数；"0" 与 "-1" 都是**有效值**，
+        // 不能用 isEmpty 之外的条件再筛（曾有人把 "0" 当"未设"处理，后果是
+        // 用户选了"立即卸载"却什么都不传，退回默认 -1 = 永不卸载，正好相反）。
+        if !weightResidencyTTL.isEmpty { a += ["--weight-residency-ttl", weightResidencyTTL] }
+        // --max-ram 是**值型** flag（`--max-ram <string>`），不是布尔。
+        // 空不传 ≠ 传 0：0 是"显式取消上限"，空是"让引擎自己决定"。两者都要能表达。
+        if !maxRam.isEmpty { a += ["--max-ram", maxRam] }
+        // --vae-tiling 是布尔 flag（无值）。与 --mmap 同一纪律：false 时不传，
+        // **不要传 --no-vae-tiling** —— 引擎没有这个负向拼写，argparse 会直接退出。
+        if vaeTiling { a += ["--vae-tiling"] }
         return a
     }
 
@@ -6245,12 +6363,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 113/114/115 虽名字带 Mlx，却是 **mlx 引擎**的图像分区参数，属 Chat 页签。
     func tabForTag(_ tag: Int) -> Tab {
         // mfluxible 专属 tag 恰好是连续的 105…112（kTagMfluxModel…kTagMfluxWiredLimit）；
-        // sd.cpp 是连续的 141…156（kTagSdCppPort…kTagSdCppMaxPending），
+        // sd.cpp 是连续的 141…160（kTagSdCppPort…kTagSdCppVaeTiling），
         // 图像引擎单选是 193/194。**这三段都必须归到 .image** —— 否则用户改一个
         // sd.cpp 参数，askRestart 会去提示"重启 Chat 服务"，点了就把 67 GB 的
         // Qwen4 重启一遍，而真正该重启的 sd-server 纹丝不动。
         if (kTagMfluxModel...kTagMfluxWiredLimit).contains(tag) { return .image }
-        if (kTagSdCppPort...kTagSdCppMaxPending).contains(tag) { return .image }
+        if (kTagSdCppPort...kTagSdCppVaeTiling).contains(tag) { return .image }
         if tag == kTagImageEngineMflux || tag == kTagImageEngineSdcpp { return .image }
         return .chat
     }
@@ -8138,8 +8256,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     ///
     /// **暴露原则**（每一项都有真机实测依据，见 SdCppConfig 各字段注释）：
     ///   露出 = 三件套路径、LoRA 目录、sigmas 预设、steps、cfg、sampler、scheduler、
-    ///          端口/绑定/输出目录/API key/队列上限、backend、mmap
-    ///   隐藏 = --offload-to-cpu（内存 +28%）、--diffusion-fa（零收益）、
+    ///          端口/绑定/输出目录/API key/队列上限、backend、attn-type、
+    ///          mmap / weight-residency-ttl / max-ram / vae-tiling
+    ///   隐藏 = --offload-to-cpu（内存 +28%）、--fa / --diffusion-fa（1f84309 起 deprecated，
+    ///          统一由 --attn-type 表达）、
     ///          --disable-segmented-compute（不解决问题）、--t5xxl/--clip_l/--clip_g（SD1.5/SDXL 专用）、
     ///          --taesd/--control-net/--hires-*（另一套工作流）、视频/多卡/实验性参数。
     ///          隐藏项**连字段都没有** —— 没有字段就没有手改 config.json 误开的入口。
@@ -8287,11 +8407,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             disabled("(buffer is nil → EXIT=139); te=cpu is the working bypass."),
         ])
 
-        // --mmap 单独一组：它不是"性能旋钮"而是"内存归属开关"，与 Qwen4 共存全靠它。
-        // 用 boolItems（"on"/"off" 两个 representedObject）而不是 choiceItems，
+        // ── --attn-type（P0）───────────────────────────────────────────────
+        // 紧跟 --backend：两者都是「哪个模块用哪个实现」的同一层语义。
+        //
+        // 为什么必须露出：commit 1f84309 起 `--fa` / `--diffusion-fa` 被标成
+        // deprecated，注意力统一走 `--attn-type`；而 Metal 上 `auto` 已强制开 flash
+        // （启动日志逐字是 `flash attention auto: MTL0 -> on (Metal)`）。
+        // 也就是说**当前没有任何别的办法关掉 flash** —— 这是唯一没有退路的地方，
+        // 所以菜单里必须有一个 off 的出口。
+        //
+        // 档位按"用户想干什么"排，不是按引擎枚举顺序：
+        //   engine default / auto → 现状（Metal = flash on）
+        //   off                   → 唯一的新能力，排查疑似 flash 数值问题时用
+        //   Custom…               → 复合写法（模块赋值），给 CUDA 机器与进阶排查
+        // sage / int8 / sol 不进档位：它们是 diffusion-only 且 Metal 上实测无收益，
+        // 放上来只会让用户在 mac 上选到一个"看起来更快"其实等价或更慢的档。
+        // 从 Custom… 手填仍然可行（pickCustom 的白名单认这三个值）。
+        items += section("Attention  --attn-type", [
+            submenuItem("Attention type", items: choiceItems(
+                current: cfg.sdcpp.attnType,
+                options: [("", "engine default — auto (= flash on Metal)"),
+                          ("auto", "auto — flash where supported (Metal: always on)"),
+                          ("flash", "flash — force flash attention"),
+                          ("off", "off — plain attention (the only way out)")],
+                customLabel: "Custom… (e.g. auto,diffusion=sol,te=off)",
+                tag: kTagSdCppAttnType)),
+            // 这两行的作用是把"为什么有个 off"讲清楚。没有它们，用户看到
+            // auto 和 off 会以为前者是"自适应、后者是降级"，实际恰恰相反。
+            disabled("Metal forces flash under auto — --fa is deprecated, so this"),
+            disabled("is the ONLY switch that can turn it off. sage/int8/sol are"),
+            disabled("diffusion-only and flash-backed on unsupported layers."),
+        ])
+
+        // ── Memory 组 ──────────────────────────────────────────────────────
+        // 这 4 项放一组，因为它们调的是同一件事：**这个引擎占多少内存**。
+        // 顺序是"先决定要不要还（mmap 决定归属），再决定什么时候还（ttl），
+        // 再给硬顶（max-ram），最后才动用有画质代价的手段（vae-tiling）"。
+        //
+        // --mmap 用 boolItems（"on"/"off" 两个 representedObject）而不是 choiceItems，
         // 因为底层是 Bool 字段，pickValue 里按 (v == "on") 还原。
-        items += section("Memory  --mmap", [
-            submenuItem("Memory-map weights", items: boolItems(
+        items += section("Memory & residency", [
+            submenuItem("Memory-map weights  --mmap", items: boolItems(
                 on: cfg.sdcpp.mmap,
                 onLabel: "On — file-mapped, not GPU-wired (default)",
                 offLabel: "Off — fully resident, needs its own RAM",
@@ -8302,6 +8458,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             disabled(cfg.sdcpp.mmap
                 ? "Keep this on — it is what makes coexistence work."
                 : "and it will fight Qwen4 for memory. Turn it back on."),
+
+            // --weight-residency-ttl：默认 300 是本 App 刻意的行为变更（引擎默认 -1）。
+            // 档位里保留 "" 与 "-1" 两个"不卸载"入口："" 是"让引擎自己决定"
+            // （当前 = -1），"-1" 是"显式禁用"（引擎改默认值时仍然不卸）。
+            // 两者并存看着啰嗦，但语义确实不同，砍掉任一个都会让某种意图无法表达。
+            submenuItem("Idle unload  --weight-residency-ttl", items: choiceItems(
+                current: cfg.sdcpp.weightResidencyTTL,
+                options: [("300", "300 s — default (frees ~500 MB after 5 min idle)"),
+                          ("600", "600 s — 10 min"),
+                          ("1800", "1800 s — 30 min"),
+                          ("0", "0 — unload right after each image (slowest next start)"),
+                          ("-1", "-1 — never unload (engine default; holds RAM forever)"),
+                          ("", "not sent — let the engine decide (currently -1)")],
+                customLabel: "Custom… (seconds; -1 disables, 0 is immediate)",
+                tag: kTagSdCppResidencyTTL)),
+            disabled("Measured idle: peak 2006 MB → 1313 MB after 60 s → 1203 MB after 260 s."),
+            // 这句必须无条件显示：300 是本 App 的默认、不是引擎默认（-1），
+            // 不讲清楚的话用户在别处看 help 会以为我们只是"没设值"，而实际是我们主动改了行为。
+            disabled("This app sends 300 by default; the engine's own default is -1."),
+            disabled("The first image after an unload pays a few seconds of reload."),
+
+            // --max-ram：留空与 0 不等价（空 = 引擎决定，0 = 显式取消上限），
+            // 所以档位里两个都留着，文案必须写清区别。默认留空。
+            submenuItem("Host RAM budget  --max-ram", items: choiceItems(
+                current: cfg.sdcpp.maxRam,
+                options: [("", "not sent — engine decides"),
+                          ("0", "0 — explicit no limit"),
+                          ("32", "32 GiB"), ("48", "48 GiB"),
+                          ("64", "64 GiB"), ("96", "96 GiB")],
+                customLabel: "Custom… (GiB, e.g. 40)", tag: kTagSdCppMaxRam)),
+            disabled("Cap for managed weight buffers only. Smaller than the model"),
+            disabled("means it stops fitting; this is a hard ceiling, not a quota."),
+
+            // --vae-tiling：默认关。开它降峰值但有接缝风险，是"爆内存时"的手动手段，
+            // 不是默认路径 —— 方向与 --mmap（默认开）刻意相反，理由写在字段注释里。
+            submenuItem("VAE tiling  --vae-tiling", items: boolItems(
+                on: cfg.sdcpp.vaeTiling,
+                onLabel: "On — 256×256 tiles, lower VAE peak, possible seams",
+                offLabel: "Off — full-frame VAE (default, no seams)",
+                tag: kTagSdCppVaeTiling)),
+            disabled(cfg.sdcpp.vaeTiling
+                ? "Measured 1024²: VAE decode 35.75 s, peak 2006 MB. Seams at tile"
+                : "Turn this on only when a large image runs out of memory —"),
+            disabled(cfg.sdcpp.vaeTiling
+                ? "borders are softened by --vae-tile-overlap 0.5, not removed."
+                : "it trades a lower peak for possible seams at tile borders."),
         ])
 
         return items
@@ -9630,6 +9832,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagSdCppMaxPending: cfg.sdcpp.maxPendingJobs = v
         // --mmap 是 Bool 字段，boolItems 的 representedObject 是 "on"/"off"，这里还原
         case kTagSdCppMmap:       cfg.sdcpp.mmap = (v == "on")
+        // ── commit 1f84309 新增 4 项 ──────────────────────────────────────
+        // --attn-type：档位含空串（= 不传 = 引擎默认 auto）。空串在这里是**有效值**
+        // （表达"没设"），必须原样写入而不是被当成"没选"忽略 —— 否则用户选了
+        // "engine default" 之后 config.json 里还留着旧的 "off"，重启也关不掉 flash。
+        case kTagSdCppAttnType:   cfg.sdcpp.attnType = v
+        // --weight-residency-ttl：档位含 "" / "-1" / "0"，三个都是有效值，同样原样写入。
+        // 特别注意 "0"：它是"立即卸载"，用 isEmpty 判断会把它误当未设而丢弃。
+        case kTagSdCppResidencyTTL: cfg.sdcpp.weightResidencyTTL = v
+        // --max-ram：同样 "" 与 "0" 语义不同，原样写入
+        case kTagSdCppMaxRam:     cfg.sdcpp.maxRam = v
+        // --vae-tiling 是 Bool，与 mmap 同一还原方式
+        case kTagSdCppVaeTiling:  cfg.sdcpp.vaeTiling = (v == "on")
         // 图像引擎切换：两个 tag 写同一个字段，值来自 representedObject。
         //
         // 必须先停掉**旧**引擎再改字段：这是 pickValue 里唯一一个「会改变 slot 身份」
@@ -9936,6 +10150,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return
             }
             cfg.sdcpp.maxPendingJobs = String(n)
+        // ── --attn-type 的自由文本入口。这是**唯一**支持复合写法的参数
+        // （`auto,diffusion=sol,te=off`），所以校验不能只查单个词。
+        //
+        // 分两层，顺序不能反：
+        //   ① 逗号切分后逐段校验，每段要么是裸类型名，要么是 `模块=类型`
+        //   ② 白名单都来自**实测**（`sd-server --attn-type <bad>` 的报错原文
+        //      与逐个试探），不是照 help 猜的：help 只给了类型名，
+        //      模块名的合法集合完全没写。
+        //
+        // 合法类型：auto / flash / off / sage / int8 / i8（别名）/ sol。
+        //   注意 `on` **不在**这里 —— 那是 `--flash-attn` 的别名取值，
+        //   `--attn-type on` 实测被引擎拒绝。
+        // 合法模块：diffusion / dit / te / llm / text_encoder / text / vae /
+        //   first_stage / controlnet / control_net / t5xxl / clip / t5 /
+        //   unet / vision / * / all。
+        // 另外：sage / int8 / sol 是 **diffusion-only**，赋给 te/vae/controlnet
+        // 会被引擎拒绝（实测 `te=sol` / `vae=i8` 都报同一句错）。
+        //
+        // 为什么要在 App 侧拦：引擎对 `--attn-type` 的校验发生在 argparse 阶段
+        // （错误信息里带 `common.cpp:330`），也就是说**服务直接起不来**。
+        // 写进 config.json 再等启动失败，用户看到的是"点了启动没反应"。
+        case kTagSdCppAttnType:
+            let raw = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 整个字段允许为空 = 不传 = 引擎默认，这是合法选择（菜单里的第一档）
+            if raw.isEmpty {
+                cfg.sdcpp.attnType = ""
+                break
+            }
+            let kinds: Set<String> = ["auto", "flash", "off", "sage", "int8", "i8", "sol"]
+            let modules: Set<String> = ["diffusion", "dit", "te", "llm", "text_encoder",
+                                        "text", "vae", "first_stage", "controlnet",
+                                        "control_net", "t5xxl", "clip", "t5", "unet",
+                                        "vision", "*", "all"]
+            // 只有这三个是 diffusion-only，赋给其他模块引擎会拒绝
+            let diffusionOnly: Set<String> = ["sage", "int8", "i8", "sol"]
+            // 哪些模块本身**就是**那个扩散主干，因此可以承接 sage/int8/sol。
+            // unet 必须在这里：它是 SD1.5/SDXL 时代对扩散主干的叫法，引擎实测
+            // `unet=sage` / `unet=int8` / `unet=i8` / `unet=sol` 全部接受。
+            // 漏掉它只会在 unet 写法上产生假阴性（拒收方向安全、不会崩），
+            // 但对 Qwen-Image 无影响（那套权重走 diffusion 这个模块名）。
+            let diffusionModules: Set<String> = ["diffusion", "dit", "unet", "*", "all"]
+            var bad = ""
+            for part in raw.split(separator: ",", omittingEmptySubsequences: false) {
+                let seg = part.trimmingCharacters(in: .whitespaces)
+                // 空段（`a,,b` 或结尾逗号）引擎实测接受，但存进配置里没意义，直接拒
+                if seg.isEmpty { bad = "(empty segment)"; break }
+                let pieces = seg.split(separator: "=", maxSplits: 1,
+                                       omittingEmptySubsequences: false)
+                if pieces.count == 1 {
+                    // 裸类型名
+                    let k = pieces[0].lowercased()
+                    if !kinds.contains(k) { bad = seg; break }
+                } else {
+                    // 模块赋值 `模块=类型`
+                    let module = String(pieces[0]).trimmingCharacters(in: .whitespaces).lowercased()
+                    let kind = String(pieces[1]).trimmingCharacters(in: .whitespaces).lowercased()
+                    if !modules.contains(module) || !kinds.contains(kind) {
+                        bad = seg
+                        break
+                    }
+                    if diffusionOnly.contains(kind) && !diffusionModules.contains(module) {
+                        bad = seg + " (sage/int8/sol are diffusion-only)"
+                        break
+                    }
+                }
+            }
+            guard bad.isEmpty else {
+                alert(title: "Invalid attention type",
+                      message: customSpec(tag).message
+                             + "\n\nRejected \"\(bad)\" — nothing was changed.")
+                return
+            }
+            cfg.sdcpp.attnType = raw
+        case kTagSdCppResidencyTTL:
+            // --weight-residency-ttl <int>：引擎原文 "expects an integer greater than
+            // or equal to -1"。注意 -1 是**合法值**（禁用），别把它当"负数一律拒绝"。
+            let raw = v.trimmingCharacters(in: .whitespaces)
+            guard let n = Int(raw), n >= -1 else {
+                alert(title: "Invalid residency TTL",
+                      message: customSpec(tag).message
+                             + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.sdcpp.weightResidencyTTL = String(n)
+        case kTagSdCppMaxRam:
+            // --max-ram：引擎报错原文 "max_ram expects a nonnegative number of GiB"，
+            // 也就是**接受小数**（如 32.5）、不接受负数与文字。
+            // 存原文而不是归一成 Int，避免把 32.5 截成 32。
+            let raw = v.trimmingCharacters(in: .whitespaces)
+            guard let f = Double(raw), f >= 0, f.isFinite else {
+                alert(title: "Invalid max RAM budget",
+                      message: customSpec(tag).message
+                             + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.sdcpp.maxRam = raw
+        // --vae-tiling 是纯布尔开关，菜单只有 on/off 两项、没有 Custom… 入口。
+        // 这里保留一个显式分支（而不是让它落进 default）是为了将来若有人给它
+        // 挂 Custom… 时不会静默丢值：default 分支是 `return`，无声无息。
+        case kTagSdCppVaeTiling:
+            let raw = v.trimmingCharacters(in: .whitespaces).lowercased()
+            guard raw == "on" || raw == "off" else {
+                alert(title: "Invalid VAE tiling value",
+                      message: "Expected on or off.\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            cfg.sdcpp.vaeTiling = (raw == "on")
         default: return
         }
         cfg.save()
@@ -10073,6 +10394,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             + "minimax 15.1 s, p-h3 23.7 s. They are only worth it for draft previews — "
             + "and flash-8 is slower than everything else with no quality gain.",
             cfg.sdcpp.sigmas)
+        // ── sd.cpp commit 1f84309 新增的 4 项
+        case kTagSdCppAttnType:   return ("Attention type (--attn-type)",
+            "Which attention kernel each module uses.\n\n"
+            + "Values: auto | flash | off | sage | int8 (alias i8) | sol — or module "
+            + "assignments such as \"auto,diffusion=sol,te=off\".\n"
+            + "Modules: diffusion/dit, te/llm/text_encoder/text, vae/first_stage, "
+            + "controlnet, t5xxl, clip, t5, unet, vision, *.\n\n"
+            + "WHY THIS EXISTS: since commit 1f84309 --fa and --diffusion-fa are "
+            + "deprecated and attention goes through this flag. On Metal, auto already "
+            + "forces flash on (startup log: \"flash attention auto: MTL0 -> on "
+            + "(Metal)\"), so off is the ONLY way to turn it back off. Use it when you "
+            + "suspect flash is behind a numerical or artefact problem.\n\n"
+            + "sage / int8 / sol are diffusion-only (assigning them to te or vae makes "
+            + "the engine refuse to start) and are flash-backed on unsupported layers. "
+            + "On this machine they measured no faster than flash; they matter on CUDA.",
+            cfg.sdcpp.attnType)
+        case kTagSdCppResidencyTTL: return ("Idle unload (--weight-residency-ttl)",
+            "Seconds of idleness before the engine unloads model components from RAM "
+            + "and VRAM. -1 = never (engine default), 0 = immediately.\n\n"
+            + "This app defaults to 300, not the engine's -1. Measured idle on this "
+            + "machine (1024²): peak 2006 MB → 1313 MB after 60 s → 1203 MB after "
+            + "260 s, so a few minutes of idleness hands back roughly 500 MB. That is "
+            + "the same goal as --mmap: leave room for the 67 GB Qwen4.\n\n"
+            + "The cost is one weight reload on the first image after unloading "
+            + "(a few seconds). Enter -1 to get the engine's old behaviour back, or 0 "
+            + "to unload after every single image.",
+            cfg.sdcpp.weightResidencyTTL)
+        case kTagSdCppMaxRam:     return ("Host RAM budget (--max-ram)",
+            "Ceiling in GiB for the host memory the engine may use for managed weight "
+            + "buffers. 0 disables the explicit limit; leaving the field empty means "
+            + "the flag is not sent at all, which lets the engine decide (not the same "
+            + "thing as 0).\n\n"
+            + "This is a hard ceiling, not a reservation. Setting it below the model "
+            + "size stops the weights from fitting in RAM buffers and pushes the engine "
+            + "onto a slower path; setting it higher than physical RAM does nothing. "
+            + "Its real use is capping sd.cpp while another engine is resident.\n\n"
+            + "Decimals are accepted (the engine parses a number, e.g. 32.5). Negative "
+            + "or non-numeric values make sd_ctx_create fail, so they are rejected here "
+            + "instead of being written to config.json.",
+            cfg.sdcpp.maxRam)
+        case kTagSdCppVaeTiling:  return ("VAE tiling (--vae-tiling)",
+            "Process VAE encode/decode in 256×256 spatial tiles to lower the memory "
+            + "peak. Off by default here.\n\n"
+            + "Measured at 1024×1024 with tiling on: VAE decode 35.75 s, peak "
+            + "2006 MB. The trade-off is seams at tile borders — --vae-tile-overlap "
+            + "(default 0.5) blends them but does not remove them. So this is a manual "
+            + "escape hatch for large images or memory-pressure situations, not the "
+            + "default path.\n\n"
+            + "Note this is a bare boolean flag: when it is off nothing is passed. "
+            + "There is no --no-vae-tiling, so a negative spelling would make the "
+            + "engine exit.",
+            cfg.sdcpp.vaeTiling ? "on" : "off")
         default:                 return ("Custom context length", "e.g. 100K / 32768", cfg.maxContext)
         }
     }
@@ -11014,6 +11387,14 @@ func runCLI(_ argv: [String]) -> Bool {
             print("  vae:             \(sd.vaePath.isEmpty ? "(not set)" : sd.vaePath)")
             print("  text encoder:    \(sd.llmPath.isEmpty ? "(not set)" : sd.llmPath)")
             print("  lora dir:        \(sd.loraDir.isEmpty ? "(not set)" : sd.loraDir)")
+            // 1f84309 新增的 4 项也逐条打印：它们的"空"全都是**有语义的**
+            // （attn-type 空 = 不传=引擎默认 auto；residency-ttl 空 = 引擎默认 -1；
+            // max-ram 空 = 引擎决定，与 0「显式取消上限」不同），
+            // 光看 config.json 看不出"没设"与"设了但等于默认"的差别。
+            print("  attn-type:       \(sd.attnType.isEmpty ? "(not set — engine default auto = flash on Metal)" : sd.attnType)")
+            print("  residency ttl:   \(sd.weightResidencyTTL.isEmpty ? "(not set — engine default -1 = never unload)" : sd.weightResidencyTTL + " s")")
+            print("  max-ram:         \(sd.maxRam.isEmpty ? "(not set — engine decides)" : sd.maxRam + " GiB")")
+            print("  vae tiling:      \(sd.vaeTiling ? "on (256x256 tiles)" : "off")")
         } else {
             for p in (activeEngine == .mlx ? kMlxGatedParams : kGatedParams) {
                 print("  \(Service.flagAvailable(p.flag) ? "✅" : "❌") \(p.flag)")
