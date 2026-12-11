@@ -3704,7 +3704,12 @@ final class Config: Codable {
     var modelDirSplash: String = ""
     /// Splash 1.0.2：服务级默认思考强度（空 = 引擎/模型模板的默认）
     var reasoningEffort: String = ""
-    /// Splash 1.1.0 新增：--kv-format（int8 / bf16）。留空 = 引擎默认 int8
+    /// --kv-format：KV cache 的存储精度。1.1.0 起有 int8 / bf16，1.8.0 起新增 nvfp4。
+    ///   - 留空 = 不传该参数，用引擎默认（int8，只有 bf16 约一半的内存）
+    ///   - bf16：保真度最高，KV 内存约 int8 的两倍
+    ///   - nvfp4：**仅 Qwen4-35B-A3B 架构有效**（存该模型训练时用的 4-bit KV，
+    ///     内存约为 int8 的 0.58 倍）；其它模型传了引擎会报错，所以菜单标签里要写明
+    /// 值以裸字符串直传（不做枚举校验），新档位不需要改拼装代码即可生效。
     var kvFormat: String = ""
     /// Splash 1.1.0 新增：--draft-model，覆盖引擎自动选的 DFlash2 仓库/目录（空 = 自动）
     var draftModel: String = ""
@@ -7583,10 +7588,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func splashSettingsItems() -> [NSMenuItem] {
         var items: [NSMenuItem] = []
 
-        // 隐藏项说明（原则 A）：--kv-format / --cache-dir / --max-request-size /
+        // 隐藏项说明（原则 A）：--cache-dir / --max-request-size /
         // --max-image-pixels / --decode-share / --request-timeout / --queue-size /
         // --allowed-origin / --draft-model / --revision 不再进菜单，但 Config 字段、
         // tag、kGatedParams 门控与 serveArguments 拼装全保留 —— 手改 config.json 仍生效。
+        //
+        // 唯一的例外是 --kv-format：它在 1.8.0 新增了 nvfp4 档（Qwen4-35B-A3B 训练时
+        // 用的 4-bit KV，内存只有 int8 的 0.58 倍），有实际收益且无法靠"默认即最优"
+        // 覆盖，所以单独放回 Memory & cache（紧跟在 Context 之后 —— KV cache 的占用
+        // 直接由 context 决定，同组最合理）。
         items += section("Memory & cache", first: true, [
             gatedSubmenu("Max memory  --max-memory", tag: kTagMaxMemory, items: choiceItems(
                 current: cfg.maxMemory,
@@ -7604,6 +7614,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                           ("512K", "512K (YaRN — changes outputs even on short prompts)"),
                           ("1M", "1M (YaRN — changes outputs even on short prompts)")],
                 customLabel: "Custom… (e.g. 100K)", tag: kTagMaxContext)),
+            // KV cache 存储精度。紧跟 Context：cache 占用 = context × 每 token 的 KV 字节，
+            // 换 kv-format 就是在不改 context 的前提下改这块内存（/ 或换回更高保真度）。
+            // 封闭枚举（引擎 --help 只认 int8/bf16/nvfp4），故不给 free-text 入口。
+            // 留空 = 不传该参数 = 引擎默认 int8。nvfp4 是 1.8.0 新增且仅 Qwen4-35B-A3B
+            // 架构有效（其它模型传了引擎会报错），标签里已标明。
+            gatedSubmenu("KV cache  --kv-format", tag: kTagKvFormat, items: choiceItems(
+                current: cfg.kvFormat,
+                options: [("", "engine default (int8)"),
+                          ("int8", "int8 — half of bf16, the default"),
+                          ("bf16", "bf16 — about twice int8's memory, highest fidelity"),
+                          ("nvfp4", "nvfp4 — Qwen4-35B-A3B only, the 4-bit KV it was trained with")],
+                customLabel: "", tag: kTagKvFormat, custom: false)),
             // 1.3.2 起默认 auto（免费空间 1/4，保底 10G、至多 32 GiB）；显式 0 才是关
             gatedSubmenu("Max cache disk  --max-cache-disk", tag: kTagCacheDisk, items: choiceItems(
                 current: cfg.maxCacheDisk,
