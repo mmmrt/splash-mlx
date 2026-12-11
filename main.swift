@@ -1,4 +1,4 @@
-//  Splash-MLX — macOS 菜单栏常驻控制器，可择一管理 Splash / mlx-serve / mfluxible（图像）推理引擎：
+//  Splash-MLX — macOS 菜单栏常驻控制器，可择一管理 Splash / mfluxible（图像）推理引擎：
 //  选中哪个引擎，就显示哪个引擎的菜单，并把启停/参数作用于它。
 //  纯 AppKit 实现（无窗口、无 Dock 图标）。
 //  服务以独立会话（setsid）子进程方式拉起，菜单栏 App 退出后服务继续运行。
@@ -16,8 +16,7 @@ import ServiceManagement
 /// 探测可执行文件在磁盘上的真实位置，**不假设任何包管理器或固定前缀**。
 ///
 /// 为什么不能写死：brew 可能是 /opt/homebrew（Apple Silicon）或 /usr/local（Intel），
-/// 也可能是自定义 prefix（~/homebrew 之类）；mlx-serve 既可能 brew 装，也可能是官方
-/// 脚本自解压到 ~/.local；Splash 也可能从源码或 release 包直接跑。
+/// 也可能是自定义 prefix（~/homebrew 之类）；Splash 也可能从源码或 release 包直接跑。
 ///
 /// 还有个隐蔽陷阱：本 App 作为登录项启动时，进程里的 PATH 通常只有
 /// `/usr/bin:/bin:/usr/sbin`，**不含 /opt/homebrew/bin**，
@@ -83,9 +82,9 @@ private func candidateBinaries(_ name: String, in dirs: [String]) -> [String] {
 /// 验证全部失败时退回第一个命中，仍由上层按「未安装」处理，不改变既有行为。
 ///
 /// - Parameters:
-///   - name: 可执行文件名，如 `mlx-serve`
-///   - envOverride: 允许用户强制指定的环境变量名，如 `MLX_SERVE_BIN`（可给绝对路径或裸命令名）
-///   - extraDirs: 调用方补充的目录（如 mlx-serve 的自解压位置）
+///   - name: 可执行文件名，如 `splash`
+///   - envOverride: 允许用户强制指定的环境变量名，如 `SPLASH_BIN`（可给绝对路径或裸命令名）
+///   - extraDirs: 调用方补充的目录（如 sd-server 的 /Applications/sd.cpp）
 private func resolveEngineBinary(_ name: String, envOverride: String, extraDirs: [String] = []) -> String? {
     if let v = ProcessInfo.processInfo.environment[envOverride], !v.isEmpty {
         if v.contains("/") {
@@ -106,13 +105,6 @@ private func resolveEngineBinary(_ name: String, envOverride: String, extraDirs:
 private let kSplashBinResolved: String? = resolveEngineBinary("splash", envOverride: "SPLASH_BIN")
 private var kSplashBin: String { kSplashBinResolved ?? "/opt/homebrew/bin/splash" }
 
-/// mlx-serve 的位置：**任意位置**探测（brew 任意 prefix / 官方脚本自解压 / 用户自定义目录）。
-/// extraDirs 保留自解压的历史位置，结果按进程缓存。
-/// 找不到时退回一个不存在的路径，让上层按「未安装」处理，不改变既有行为。
-private let kMlxBinResolved: String? = resolveEngineBinary("mlx-serve", envOverride: "MLX_SERVE_BIN",
-    extraDirs: [homeURL().path + "/.local/lib/mlx-serve", homeURL().path + "/.local/bin"])
-private var kMlxBin: String { kMlxBinResolved ?? (homeURL().path + "/.local/lib/mlx-serve/mlx-serve") }
-
 /// mfluxible-server 的位置：复用同一套「任意位置探测」，extraDirs 补官方 venv 安装位
 /// ~/.mfluxible/venv/bin（用 homeURL() 拼，不写死用户目录）。找不到时退回该 venv 路径，
 /// 让上层按「未安装」处理并给出安装指引。
@@ -128,13 +120,6 @@ private var kMfluxibleBin: String { kMfluxibleBinResolved ?? (homeURL().path + "
 private let kSdCppBinResolved: String? = resolveEngineBinary("sd-server", envOverride: "SDCPP_BIN",
     extraDirs: ["/Applications/sd.cpp", "/opt/homebrew/bin", "/usr/local/bin"])
 private var kSdCppBin: String { kSdCppBinResolved ?? "/Applications/sd.cpp/sd-server" }
-
-/// vmlx 的位置：uv tool 标准安装位 ~/.local/bin，也探测 pipx 位。
-/// 注意 vmlx 没有 --version，resolveEngineBinary 的验证循环会全失败，
-/// 但它 `hits.first` 的回退仍返回正确路径 —— 这是预期行为，不改 resolveEngineBinary。
-private let kVmlxBinResolved: String? = resolveEngineBinary("vmlx", envOverride: "VMLX_BIN",
-    extraDirs: [homeURL().path + "/.local/bin", homeURL().path + "/.local/pipx/venvs/vmlx/bin"])
-private var kVmlxBin: String { kVmlxBinResolved ?? (homeURL().path + "/.local/bin/vmlx") }
 
 /// 引擎进程的 PATH：把它自己所在目录放最前，再接全部探测目录。
 /// 这样无论引擎装在哪个 prefix，它自己拉起的子进程都能找到同伴（splash 的 python 尤其依赖这个）。
@@ -445,9 +430,7 @@ enum Thermal {
 /// （二进制路径 / 参数探测 / 健康检查端点）都作用于正确的引擎。
 enum Engine: String, Codable, CaseIterable {
     case splash
-    case mlx
     case mfluxible
-    case vmlx
     /// stable-diffusion.cpp 的常驻服务（sd-server）。与 mfluxible 同为图像引擎，
     /// 两者在 Image 页签上二选一（见 `Config.imageEngine`）。
     /// 补做这个 case 时**必须**把 `Engine` 的全部穷举 switch 一起补齐；
@@ -457,9 +440,7 @@ enum Engine: String, Codable, CaseIterable {
     var displayName: String {
         switch self {
         case .splash:    return "Splash"
-        case .mlx:       return "MLX Serve"
         case .mfluxible: return "Mfluxible (Image)"
-        case .vmlx:      return "vMLX"
         case .sdcpp:     return "sd.cpp (Image)"
         }
     }
@@ -467,53 +448,43 @@ enum Engine: String, Codable, CaseIterable {
     var defaultPort: String {
         switch self {
         case .splash:    return "8000"
-        case .mlx:       return "11234"
         case .mfluxible: return "8420"
-        case .vmlx:      return "18000"
         // sd-server 的 `--listen-port` 默认值（help 原文 "default: 1234"）
         case .sdcpp:     return "1234"
         }
     }
 
-    /// 健康检查端点。Splash 是 `/status`，mlx-serve 与 mfluxible 是 `/health`。
+    /// 健康检查端点。Splash 是 `/status`，mfluxible 是 `/health`。
     /// **sd.cpp 没有 `/health`**（实测 404）：它最轻的 200 响应是 `/v1/models`，
     /// 所以 sd-server 的存活探测走那个（见 Engine.sdHealthPath 说明）。
     var healthPath: String {
         switch self {
         case .splash:    return "/status"
-        case .mlx:       return "/health"
         case .mfluxible: return "/health"
-        case .vmlx:      return "/health"
         case .sdcpp:     return "/v1/models"
         }
     }
 
-    /// 能力探测要跑的命令。Splash 的 serve 参数在 `serve --help` 里；
-    /// mlx-serve 的 flag 全在顶层 `--help` 里（`serve` 只是子命令）。
+    /// 能力探测要跑的命令。Splash 的 serve 参数在 `serve --help` 里。
     /// mfluxible 没有 serve-flag 语义（配置全走 env），serveFlags() 对它直接返回
     /// 固定小集合、不会真跑这里，保留 ["--help"] 只为语义完整。
-    /// sd-server 的 flag 全在顶层 `--help` 里（无子命令），与 mlx 同类。
+    /// sd-server 的 flag 全在顶层 `--help` 里（无子命令）。
     var helpArguments: [String] {
         switch self {
         case .splash:    return ["serve", "--help"]
-        case .mlx:       return ["--help"]
         case .mfluxible: return ["--help"]
-        case .vmlx:      return ["serve", "--help"]
         case .sdcpp:     return ["--help"]
         }
     }
 
-    /// 已安装版本查询的参数。splash/mlx/mfluxible 都接受 --version（输出格式各异），
-    /// vMLX 没有 --version（实测 rc=2），版本号改走 dist-info 目录名解析
-    /// （见 Service.vmlxInstalledVersion）。
+    /// 已安装版本查询的参数。splash/mfluxible 都接受 --version（输出格式各异）。
     /// sd-server 的 `--version` 退出码 0，输出
     /// "stable-diffusion.cpp version unknown, commit <hash>" —— 版本号字段是 unknown，
     /// 真正可辨识的是那条 commit hash（见 Service.sdcppInstalledVersion）。
     var versionArguments: [String] {
         switch self {
-        case .splash, .mlx, .mfluxible: return ["--version"]
-        case .vmlx:                      return []
-        case .sdcpp:                     return ["--version"]
+        case .splash, .mfluxible: return ["--version"]
+        case .sdcpp:               return ["--version"]
         }
     }
 }
@@ -542,7 +513,7 @@ enum Tab: String, Codable, CaseIterable {
 /// 跨线程传给后台队列（App 的启停就是在后台队列上跑的）。
 struct EngineSlot {
     let tab: Tab
-    /// chat: `.splash` 或 `.mlx`；image: 恒为 `.mfluxible`
+    /// chat: `.splash`；image: 由 `Config.imageEngine` 决定（`.mfluxible` 或 `.sdcpp`）
     let engine: Engine
     /// 已归一化的端口（空值在 `slot(_:_:)` 里就替换成该引擎的默认端口）
     let port: String
@@ -553,9 +524,7 @@ struct EngineSlot {
     var bin: String {
         switch engine {
         case .splash:    return kSplashBin
-        case .mlx:       return kMlxBin
         case .mfluxible: return kMfluxibleBin
-        case .vmlx:      return kVmlxBin
         case .sdcpp:     return kSdCppBin
         }
     }
@@ -570,13 +539,11 @@ struct EngineSlot {
     var pidURL: URL { pidFileURL(for: tab) }
 
     /// 该 slot 在当前配置下要服务的模型名（CLI `--status` 报告用）。
-    /// 三个引擎的模型名分别存在三套互不相干的子配置里，只能按引擎取。
+    /// 各引擎的模型名分别存在互不相干的子配置里，只能按引擎取。
     func model(in cfg: Config) -> String {
         switch engine {
         case .splash:    return cfg.model
-        case .mlx:       return cfg.mlx.model
         case .mfluxible: return cfg.mfluxible.model
-        case .vmlx:      return cfg.vmlx.model
         // sd.cpp 的「模型名」就是扩散模型文件名 —— 它的身份由 .gguf 决定，
         // 不像 mfluxible 那样有一个抽象的 model key
         case .sdcpp:     return cfg.sdcpp.modelPath.isEmpty
@@ -608,9 +575,7 @@ var activeConfig: Config = Config()
 var engineBin: String {
     switch activeEngine {
     case .splash:    return kSplashBin
-    case .mlx:       return kMlxBin
     case .mfluxible: return kMfluxibleBin
-    case .vmlx:      return kVmlxBin
     case .sdcpp:     return kSdCppBin
     }
 }
@@ -645,26 +610,20 @@ func applyTab(_ cfg: Config, _ tab: Tab) {
     switch tab {
     case .chat:
         // Chat 页签不支持图像引擎：老配置若在 `chatEngine` 里留下 .mfluxible / .sdcpp
-        // （手改 config.json 或未来字段扩展），按 mlx 兜底而不是崩在 switch 里
+        // （手改 config.json 或未来字段扩展），按 splash 兜底而不是崩在 switch 里
         let e: Engine = (cfg.chatEngine == .mfluxible || cfg.chatEngine == .sdcpp)
-                         ? .mlx : cfg.chatEngine
+                         ? .splash : cfg.chatEngine
         syncEngine(e)
         switch e {
         case .splash:
             syncPort(cfg.port)
             activeModelDirOverride = cfg.modelDirSplash
-        case .mlx:
-            syncPort(cfg.mlx.port)
-            activeModelDirOverride = cfg.mlx.modelDir
         case .mfluxible:
             syncPort(cfg.mfluxible.port)
             activeModelDirOverride = ""
-        case .vmlx:
-            syncPort(cfg.vmlx.port)
-            activeModelDirOverride = ""
         case .sdcpp:
-            // 非法 chatEngine 已在上面被兜底成 .mlx，走到这里只为 switch 穷举；
-            // 与两个图像引擎同立场：没有「本地模型目录覆盖」语义
+            // 非法 chatEngine 已在上面被兜底成 .splash，走到这里只为 switch 穷举；
+            // 与图像引擎同立场：没有「本地模型目录覆盖」语义
             syncPort(cfg.sdcpp.port)
             activeModelDirOverride = ""
         }
@@ -682,7 +641,7 @@ func applyTab(_ cfg: Config, _ tab: Tab) {
         case .mfluxible:
             syncPort(cfg.mfluxible.port)
             activeModelDirOverride = ""
-        case .splash, .mlx, .vmlx:
+        case .splash:
             // 不可能到达（ie 已被上面夹成二元），显式列出以满足穷举、不给 default 留口子
             syncPort(cfg.mfluxible.port)
             activeModelDirOverride = ""
@@ -704,25 +663,18 @@ func slot(_ cfg: Config, _ tab: Tab) -> EngineSlot {
     switch tab {
     case .chat:
         let e: Engine = (cfg.chatEngine == .mfluxible || cfg.chatEngine == .sdcpp)
-                         ? .mlx : cfg.chatEngine
+                         ? .splash : cfg.chatEngine
         switch e {
         case .splash:
             return EngineSlot(tab: .chat, engine: .splash,
                               port: cfg.port.isEmpty ? Engine.splash.defaultPort : cfg.port,
                               modelDirOverride: cfg.modelDirSplash)
-        case .mlx, .mfluxible:
-            return EngineSlot(tab: .chat, engine: e,
-                              port: cfg.mlx.port.isEmpty ? Engine.mlx.defaultPort : cfg.mlx.port,
-                              modelDirOverride: cfg.mlx.modelDir)
-        case .vmlx:
-            return EngineSlot(tab: .chat, engine: .vmlx,
-                              port: cfg.vmlx.port.isEmpty ? Engine.vmlx.defaultPort : cfg.vmlx.port,
-                              modelDirOverride: "")
-        case .sdcpp:
-            // 同 applyTab：chatEngine 里的图像引擎值已在上方兜底成 .mlx
-            return EngineSlot(tab: .chat, engine: .mlx,
-                              port: cfg.mlx.port.isEmpty ? Engine.mlx.defaultPort : cfg.mlx.port,
-                              modelDirOverride: cfg.mlx.modelDir)
+        case .mfluxible, .sdcpp:
+            // 同 applyTab：chatEngine 里的图像引擎值已在上方兜底成 .splash，
+            // 走到这里只为 switch 穷举
+            return EngineSlot(tab: .chat, engine: .splash,
+                              port: cfg.port.isEmpty ? Engine.splash.defaultPort : cfg.port,
+                              modelDirOverride: cfg.modelDirSplash)
         }
     case .image:
         let ie: Engine = (cfg.imageEngine == .sdcpp) ? .sdcpp : .mfluxible
@@ -869,68 +821,8 @@ private let kGatedParams: [(tag: Int, flag: String)] = [
     (kTagSplashCacheHistSpacing, "--cache-history-spacing"),
 ]
 
-/// mlx-serve 专属参数。tag 从 11 起编号，和 Splash 的 1–8 严格分开，
-/// 这样同一个 tag 不会在两个引擎下含义不同。
-private let kTagMlxPort       = 11
-private let kTagMlxHost       = 12
-private let kTagMlxCtx        = 13
-private let kTagMlxKvQuant    = 14
-private let kTagMlxPrefixDisk = 15
-private let kTagMlxResident   = 16
-private let kTagMlxIdle       = 17
-private let kTagMlxPrefixMem  = 21
-private let kTagMlxPrefixEnt  = 22
-private let kTagMlxResidentMem = 23
-private let kTagMlxDrafter    = 18
-private let kTagMlxVision     = 19
-private let kTagMlxMetrics    = 20
-private let kTagMlxMTP        = 24
-private let kTagMlxPLD        = 25
-/// mlx-serve 26.10.1 新增（tag 从 45 起 —— 35-44 已给 Splash 1.2.x，全局不重号）
-private let kTagMlxPleGpu          = 45
-private let kTagMlxMtpGreedyTail   = 46
-private let kTagMlxMtpDepth        = 47
-private let kTagMlxMaxMtpCtx       = 48
-private let kTagMlxDecodeAttnQuant = 49
-private let kTagMlxEngine          = 50
-private let kTagMlxMlxGguf         = 51
-private let kTagMlxLanShare        = 52
-private let kTagMlxLanDiscover     = 53
-private let kTagMlxReasoningBudget = 54
-private let kTagMlxNoPreventSleep  = 55
-private let kTagMlxSkipMemPreflight = 56
-private let kTagMlxOsReserveGib    = 57
-private let kTagMlxDspark          = 58
-/// API Key 项在能力表里的投影：菜单是否给出"env 注入"这一档，取决于引擎认不认识 --api-key-env
-private let kTagMlxApiKeyEnv       = 59
-/// mlx-serve 26.11.x 新增（tag 接 Splash 新块从 68 起；99 已被 kInfoTag 占用，跳过）。
-/// 外露仅 --no-plugins（插件排障开关），其余为"隐藏"项：不进菜单，
-/// 但 tag/门控/字段/拼装全保留，手改 config.json 仍生效（原则 A）。
-private let kTagMlxNoPlugins         = 68   // --no-plugins（外露，26.11.3 插件排障）
-private let kTagMlxShutdownPersist   = 83   // --shutdown-persist-secs（隐藏；Service.stop 等待窗口跟随它）
-private let kTagMlxAne               = 84   // --ane（隐藏，整模型搬 ANE —— 与 Splash 的 FFN 拆分不是一回事）
-private let kTagMlxAneSlots          = 85   // --ane-slots（隐藏，依赖 --ane）
-private let kTagMlxInt8Qk            = 86   // --int8-qk（隐藏，有损；Flash-Next >2K 不走该路径）
-private let kTagMlxW8a8              = 87   // --w8a8 / --no-w8a8（隐藏，仅媒体模型，与文本 LLM 无关）
-private let kTagMlxLmHeadMxfp8       = 88   // --lm-head-mxfp8 / --no-…（隐藏，Mac 需显式 opt-in 且有损）
-private let kTagMlxMtpMinDepth       = 89   // --mtp-min-depth（隐藏，自适应下界）
-private let kTagMlxMtpMaxDepth       = 90   // --mtp-max-depth（隐藏，承接旧 --mtp-depth 的新拼写）
-private let kTagMlxDist              = 91   // --dist（隐藏，双机 Thunderbolt RDMA）
-private let kTagMlxDistModel         = 92   // --dist-model（隐藏）
-private let kTagMlxDistCoordinator   = 93   // --dist-coordinator（隐藏）
-private let kTagMlxDistDevice        = 94   // --dist-device（隐藏）
-private let kTagMlxDistSplit         = 95   // --dist-split（隐藏）
-private let kTagMlxNoPrefixCacheRam  = 96   // --no-prefix-cache-ram（隐藏）
-private let kTagMlxWarmupFull        = 97   // --warmup-full（隐藏，基准测试用）
-private let kTagMlxLlamaMtpDrafts    = 98   // --llama-mtp-drafts（隐藏，GGUF MTP 路径）
-// 99 = kInfoTag，跳过
-private let kTagMlxLlamaUbatch       = 100  // --llama-ubatch（隐藏，GGUF 精细调参）
-private let kTagMlxAblationProfiles  = 101  // --ablation-profiles（隐藏，须与 key-file 成对）
-private let kTagMlxAblationKeyFile   = 102  // --ablation-key-file（隐藏）
-private let kTagMlxWiredMarginGib    = 103  // --wired-margin-gib（隐藏，源码隐藏旋钮，非公开契约）
-
 /// mfluxible（图像引擎）专属参数。tag 从 105 起（既有最大 104，99 = kInfoTag，全局不重号）。
-/// **不进 kGatedParams / kMlxGatedParams**：那两张表是 LLM serve-flag 门控专属，
+/// **不进 kGatedParams**：那张表是 splash 的 LLM serve-flag 门控专属，
 /// mfluxible 的配置全走环境变量，没有 flag 可探测，菜单也不走 gatedSubmenu。
 private let kTagMfluxModel      = 105  // MFLUXIBLE_MODEL
 private let kTagMfluxQuantize   = 106  // MFLUXIBLE_QUANTIZE
@@ -941,41 +833,7 @@ private let kTagMfluxOutputDir  = 110  // MFLUXIBLE_OUTPUT_DIR
 private let kTagMfluxCacheLimit = 111  // MFLUXIBLE_MLX_CACHE_LIMIT_MB（MLX 计算结果缓存上限）
 private let kTagMfluxWiredLimit = 112  // MFLUXIBLE_MLX_WIRED_LIMIT_MB（MLX wired 锁定内存上限）
 
-/// mlx-serve **图像模型**专属参数（26.11.3 --help 实测）。tag 接既有最大 112 起，全局不重号。
-/// 这些 flag 引擎层面是认识的，但只对图像（媒体 DiT）模型有意义，所以除 flagAvailable 外
-/// 还要过 ModelCapGate.imageOnly 这道模型分区门；反之 chat 专属项过 .chatOnly。
-private let kTagMlxAneImage      = 113  // --ane-image（图像 DiT 的 MLP 份额搬 ANE；实测仅 Krea 族生效，对 minimax_h3_image 无效）
-private let kTagMlxAneSplit      = 114  // --ane-split（强制媒体 offload 的 ANE 份额 0..1，不按模型校准）
-private let kTagMlxMaxConcurrent = 115  // --max-concurrent（请求队列规模；引擎默认 1）
-
-/// vMLX 引擎专属参数（tag 接既有最大 115 起，全局不重号）。
-/// 与 mfluxible 同一纪律：不进 kGatedParams / kMlxGatedParams（那是 LLM serve-flag 门控），
-/// 菜单直接列固定档位；defaultTopP / defaultTopK 是隐藏项，不进菜单（手改 config.json 生效）。
-private let kTagVmlxPort             = 116  // --port
-private let kTagVmlxHost             = 117  // --host
-private let kTagVmlxMaxNumSeqs       = 118  // --max-num-seqs
-private let kTagVmlxContinuousBatch  = 119  // --continuous-batching
-private let kTagVmlxPrefixCache      = 120  // --enable-prefix-cache
-private let kTagVmlxEnableThinking   = 121  // --default-enable-thinking
-private let kTagVmlxTemperature      = 122  // --default-temperature
-private let kTagVmlxLogLevel         = 123  // --log-level
-private let kTagVmlxApiKey           = 124  // --api-key（自由文本，经 setVmlxAPIKey 写入）
-private let kTagVmlxSpecModel        = 125  // --speculative-model（自由文本，经 setVmlxSpecModel 写入；已摘出菜单）
-// 以下 9 项为「实测最优默认值」旋钮。默认值全部来自对 Ornith JANG_4M 的真机冒烟
-// （12s 就绪 / 400tok 生成 102.2 tok/s / ssm_companion_l2=true），不是照抄引擎文档。
-private let kTagVmlxTextOnly         = 126  // --text-only（默认开，见下方组合说明）
-private let kTagVmlxDisableNativeMtp = 127  // --disable-native-mtp（默认开，见下方组合说明）
-private let kTagVmlxCacheMemoryMb    = 128  // --cache-memory-mb
-private let kTagVmlxSsmStateCacheSize = 129 // --ssm-state-cache-size
-private let kTagVmlxKvQuant          = 130  // --kv-cache-quantization
-private let kTagVmlxUsePagedCache    = 131  // --use-paged-cache
-private let kTagVmlxBlockDiskMaxGb   = 132  // --block-disk-cache-max-gb
-private let kTagVmlxMaxTokens        = 133  // --max-tokens
-private let kTagVmlxMaxPromptTokens  = 134  // --max-prompt-tokens
-private let kTagVmlxNoJit            = 135  // --no-jit
-private let kTagVmlxNoBundledDflash2 = 136  // --no-bundled-dflash2（默认开：草稿头会强制关闭 continuous batching）
-
-/// Splash 1.7.4 / 1.7.5 新增的 4 个 serve 参数（tag 接既有最大 136 起，全局不重号）。
+/// Splash 1.7.4 / 1.7.5 新增的 4 个 serve 参数（tag 137–140，全局不重号）。
 /// 全部**外露**：每一项都对应一个用户可感知的行为（停止收尾时长 / 草稿头版本 /
 /// 权重加载模式 / SSD 缓存历史点间隔），不是纯排障旋钮。
 private let kTagSplashShutdownTimeout  = 137  // --shutdown-timeout（1.7.4；停止时给在跑请求的收尾时间，默认 5s、上限 15s、0/off=立即停）
@@ -984,8 +842,8 @@ private let kTagSplashWeights          = 139  // --weights（1.7.4；original=�
 private let kTagSplashCacheHistSpacing = 140  // --cache-history-spacing（1.7.5；SSD 缓存历史点间隔，默认 8K、最小 4K；需 --persistent-cache）
 
 /// sd.cpp 引擎专属参数（tag 接既有最大 140 起，全局不重号）。
-/// 与 mfluxible/vmlx 同一纪律：**不进 kGatedParams / kMlxGatedParams**（那是 LLM serve-flag
-/// 门控表），菜单直接列固定档位；sd-server 的参数集合与 splash/mlx 几乎无交集，
+/// 与 mfluxible 同一纪律：**不进 kGatedParams**（那是 splash 的 LLM serve-flag
+/// 门控表），菜单直接列固定档位；sd-server 的参数集合与 splash 几乎无交集，
 /// 混进通用门控只会让 flagAvailable 探测一个不存在的 flag。
 private let kTagSdCppPort           = 141  // --listen-port
 private let kTagSdCppHost           = 142  // --listen-ip
@@ -1260,116 +1118,19 @@ for s in MODELS:
         print(TAB.join([s.key, s.repo]))
 """
 
-/// mlx-serve 26.10.1 起支持 `--api-key-env <VAR>`：密钥从环境变量读，
-/// 不再出现在 argv 里（进程表全机可读，`--api-key` 传明文密钥等于挂在橱窗里）。
-/// serveArguments 里传的名字和 Service.start 注入的必须一致 —— 单一真相放这里。
-private let kMlxApiKeyEnvVar = "MLX_SERVE_API_KEY"
-
-/// MLX 版的能力约束表。语义和 kGatedParams 完全一致：
-/// 引擎 `--help` 里没有这个 flag，整组就置灰、且不拼进命令行。
-private let kMlxGatedParams: [(tag: Int, flag: String)] = [
-    (kTagMlxPort,       "--port"),
-    (kTagMlxHost,       "--host"),
-    (kTagMlxCtx,        "--ctx-size"),
-    (kTagMlxKvQuant,    "--kv-quant"),
-    (kTagMlxPrefixDisk, "--prefix-cache-disk"),
-    (kTagMlxPrefixMem,  "--prefix-cache-mem"),
-    (kTagMlxPrefixEnt,  "--prefix-cache-entries"),
-    (kTagMlxResident,   "--max-resident-models"),
-    (kTagMlxResidentMem, "--max-resident-mem"),
-    (kTagMlxIdle,       "--idle-evict-secs"),
-    (kTagMlxDrafter,    "--drafter"),
-    (kTagMlxVision,     "--no-vision"),
-    (kTagMlxMetrics,    "--metrics"),
-    (kTagMlxMTP,        "--mtp"),
-    (kTagMlxPLD,        "--no-pld"),
-    // 实测 26.9.6 → 26.10.1 的 flag 差集只有 4 项：--ple-gpu / --mlx-gguf /
-    // --mtp-greedy-tail / --prefill-decode-share（最后一项本版本不暴露）。
-    // 要点两条：
-    //   --ple-gpu 是当前在跑的 Qwen3.8-Flash-Next 专属优化（n-gram 表上 GPU）；
-    //   --no-decode-attn-quant 是"逃生门"：有损 decode 注意力权重量化（INT8/NVFP4 侧副本）
-    //   **自 26.9.6 起就默认 ON**（两版帮助原文逐字相同），这里只补一个显式关断口。
-    (kTagMlxPleGpu,          "--ple-gpu"),
-    (kTagMlxMtpGreedyTail,   "--mtp-greedy-tail"),
-    (kTagMlxMtpDepth,        "--mtp-depth"),
-    (kTagMlxMaxMtpCtx,       "--max-mtp-ctx"),
-    (kTagMlxDecodeAttnQuant, "--no-decode-attn-quant"),
-    (kTagMlxEngine,          "--engine"),
-    (kTagMlxMlxGguf,         "--mlx-gguf"),
-    (kTagMlxLanShare,        "--lan-share"),
-    (kTagMlxLanDiscover,     "--lan-discover"),
-    (kTagMlxReasoningBudget, "--reasoning-budget"),
-    (kTagMlxNoPreventSleep,  "--no-prevent-sleep"),
-    (kTagMlxSkipMemPreflight, "--skip-mem-preflight"),
-    (kTagMlxOsReserveGib,    "--os-reserve-gib"),
-    (kTagMlxDspark,          "--dspark"),
-    (kTagMlxApiKeyEnv,       "--api-key-env"),
-    // mlx-serve 26.11.x 新增：外露 1 项 + 隐藏项全部登记（隐藏 ≠ 删门控）。
-    // --w8a8 / --lm-head-mxfp8 的负向拼写（--no-…）在 serveArguments 里单独 flagAvailable。
-    (kTagMlxNoPlugins,        "--no-plugins"),
-    (kTagMlxShutdownPersist,  "--shutdown-persist-secs"),
-    (kTagMlxAne,              "--ane"),
-    (kTagMlxAneSlots,         "--ane-slots"),
-    (kTagMlxInt8Qk,           "--int8-qk"),
-    (kTagMlxW8a8,             "--w8a8"),
-    (kTagMlxLmHeadMxfp8,      "--lm-head-mxfp8"),
-    (kTagMlxMtpMinDepth,      "--mtp-min-depth"),
-    (kTagMlxMtpMaxDepth,      "--mtp-max-depth"),
-    (kTagMlxDist,             "--dist"),
-    (kTagMlxDistModel,        "--dist-model"),
-    (kTagMlxDistCoordinator,  "--dist-coordinator"),
-    (kTagMlxDistDevice,       "--dist-device"),
-    (kTagMlxDistSplit,        "--dist-split"),
-    (kTagMlxNoPrefixCacheRam, "--no-prefix-cache-ram"),
-    (kTagMlxWarmupFull,       "--warmup-full"),
-    (kTagMlxLlamaMtpDrafts,   "--llama-mtp-drafts"),
-    (kTagMlxLlamaUbatch,      "--llama-ubatch"),
-    (kTagMlxAblationProfiles, "--ablation-profiles"),
-    (kTagMlxAblationKeyFile,  "--ablation-key-file"),
-    (kTagMlxWiredMarginGib,   "--wired-margin-gib"),
-    // 图像（媒体 DiT）专属 flag：引擎认识它们，但是否适用由 ModelCapGate.imageOnly 判
-    (kTagMlxAneImage,         "--ane-image"),
-    (kTagMlxAneSplit,         "--ane-split"),
-    (kTagMlxMaxConcurrent,    "--max-concurrent"),
-]
-
+/// tag → splash 的长选项。`kGatedParams` 是唯一真相来源，这里只做一次查表。
 private func flagForTag(_ tag: Int) -> String? {
-    (kGatedParams + kMlxGatedParams).first { $0.tag == tag }?.flag
+    kGatedParams.first { $0.tag == tag }?.flag
 }
 
 /// tag → 该参数依赖的**模型包自带部件/分区**。和 flagForTag 同构，供 validateMenuItem 兜底。
-/// 返回数组：一项可能同时受多道模型门约束（如 --mtp 既要包里有 MTP 头，又必须是文本模型），
-/// 数组内是 AND —— 全部满足才可用。没登记 = 不依赖模型（只受引擎能力门控）。
-///
-/// **分区门（.chatOnly / .imageOnly）这张表是 `MLXConfig.serveArguments` 分区守卫的精确镜像**：
-/// serveArguments 里凡是带 `!isImage` 守卫的 flag 都在下面登记 .chatOnly，凡是带 `isImage`
-/// 守卫的登记 .imageOnly。两处必须同步改 —— 否则会出现"菜单能点、命令行却不拼"
-/// （用户以为生效了）或"菜单置灰、命令行还在拼"（白占内存）的缝隙。
-/// 隐藏项（不进菜单）也一并登记：validateMenuItem 虽查不到它们的 tag，但这张表
-/// 同时充当"哪些 flag 属于哪个分区"的单一真相文档，未来把隐藏项提到菜单时不会遗漏。
+/// 返回数组：一项可能同时受多道模型门约束，数组内是 AND —— 全部满足才可用。
+/// 没登记 = 不依赖模型（只受引擎能力门控）。
 private func capGatesForTag(_ tag: Int) -> [AppDelegate.ModelCapGate] {
     switch tag {
-    // --mtp 是投机解码：模型包里得真带头，且只对文本生成模型有意义（两道门 AND）
-    case kTagMlxMTP:           return [.mtp, .chatOnly]
-    // --no-vision 关掉视觉塔：包里得有视觉塔才有意义，且图像包的视觉塔是它的文本编码器，
-    // 关掉模型就跑不起来 —— 所以图像模型下同样禁用
-    case kTagMlxVision:        return [.vision, .chatOnly]
     // Splash --disable-ane 的 needs="dense_ffn"：ANE FFN 拆分只对 dense 模型生效，
     // MoE 包（专家权重）上整组置灰。探测不到包时 fail open（见 ModelCaps.denseFfn）。
     case kTagSplashDisableAne: return [.denseFfn]
-    // ── 文本生成（chat/completion）专属：与 serveArguments 的 !isImage 守卫一一对应。
-    // 上下文/KV/前缀缓存/解码注意力量化是 KV-cache 解码器语义，图像 DiT 没有 token 序列；
-    // MTP/PLD/drafter/dspark/llama-* 是投机解码路径；.gguf 是文本模型的分发格式。
-    case kTagMlxCtx, kTagMlxKvQuant, kTagMlxPrefixMem, kTagMlxPrefixDisk,
-         kTagMlxPrefixEnt, kTagMlxNoPrefixCacheRam, kTagMlxPLD, kTagMlxReasoningBudget,
-         kTagMlxPleGpu, kTagMlxDrafter, kTagMlxMtpGreedyTail, kTagMlxMtpDepth,
-         kTagMlxMtpMaxDepth, kTagMlxMaxMtpCtx, kTagMlxMtpMinDepth, kTagMlxDecodeAttnQuant,
-         kTagMlxEngine, kTagMlxMlxGguf, kTagMlxDspark, kTagMlxAne, kTagMlxAneSlots,
-         kTagMlxInt8Qk, kTagMlxLmHeadMxfp8, kTagMlxLlamaMtpDrafts, kTagMlxLlamaUbatch:
-        return [.chatOnly]
-    // ── 图像（媒体 DiT）专属：与 serveArguments 的 isImage 守卫一一对应。
-    case kTagMlxAneImage, kTagMlxAneSplit, kTagMlxW8a8, kTagMlxMaxConcurrent:
-        return [.imageOnly]
     default:                   return []
     }
 }
@@ -1469,84 +1230,44 @@ private var splashModelsDir: URL {
     return URL(fileURLWithPath: root).appendingPathComponent("install/models")
 }
 
-/// mlx-serve 的模型库。默认 `~/.mlx-serve/models`，但它是 `--model-dir` 可改的，
-/// 所以用户能手动覆盖（本机默认目录已软链到 /Users/mrt/Models）。
-private var mlxModelsDir: URL {
-    if !activeModelDirOverride.isEmpty { return URL(fileURLWithPath: activeModelDirOverride) }
-    return homeURL().appendingPathComponent(".mlx-serve/models")
-}
-
 /// 当前引擎的模型目录（扫描 + Open models folder 用）
 private var engineModelsDir: URL {
     if !activeModelDirOverride.isEmpty { return URL(fileURLWithPath: activeModelDirOverride) }
     switch activeEngine {
     case .splash: return splashModelsDir
-    case .mlx:    return mlxModelsDir
     // 图像引擎的模型权重由引擎按需下载到 HF 缓存（量化副本另在 ~/.cache/mfluxible），
     // 没有自己的模型库目录 —— Open models folder 指向 HF 缓存最有意义
     case .mfluxible: return hfHubDir
-    // vMLX 解析模型时读 HF 缓存（见 VmlxConfig.resolvedModelArg），但「打开模型文件夹」
-    // 要展示的是**整个模型库**：用户要求这里就是 ~/Models 根，与 mlx 页签同一处。
-    // 两件事分离：hfHubDir 是缓存布局根（含 models--*），Models 根是统一模型库
-    //（含 ddalcu/Qwen/incoai 实体包 + hf-hub 缓存子目录）。
-    case .vmlx: return unifiedModelsRoot
     // sd.cpp 的模型是用户自己摆好的 .gguf / .safetensors（不分 org/repo 布局），
-    // 默认都放在 ~/Models 下的 Kasugai 全家桶里 —— 与 vmlx 同立场，指统一模型库根
+    // 默认都放在 ~/Models 下的 Kasugai 全家桶里 —— 指统一模型库根
     case .sdcpp: return unifiedModelsRoot
     }
 }
 
 /// 统一模型库根。用户要求所有模型（实体包与 HF 缓存布局）都在这里统一管理。
-/// 与 mlxModelsDir 的区别：mlxModelsDir 默认 `~/.mlx-serve/models`（那是**引擎自己**
-/// 的默认目录，本机已软链到 Models，但别处可能不是），这里直接给 Models 根，
-/// 不依赖任何引擎的目录约定。
+/// 直接给 ~/Models 根，不依赖任何引擎的目录约定。
 private var unifiedModelsRoot: URL {
     if !activeModelDirOverride.isEmpty { return URL(fileURLWithPath: activeModelDirOverride) }
     return homeURL().appendingPathComponent("Models")
 }
 
 // ==== MODEL-CAPS-BEGIN ====
-/// 模型包**自带**的能力（MTP 投机头 / 视觉塔）。和 `Service.flagAvailable` 是两条独立门控：
+/// 模型包**自带**的能力。和 `Service.flagAvailable` 是两条独立门控：
 /// 引擎认不认某个 flag 问的是引擎 `--help`；模型有没有某个部件问的是**磁盘上的包**。
-/// 两者都满足，菜单项才可用 —— 例如 `--mtp` 引擎认识、但模型没带头，开了也白开。
-///
-/// 探测依据（均在真机上对两种打包风格实测过）：
-///   - MTP：① `mtp/weights.safetensors` sidecar（ddalcu 的 Qwen3.6 包）
-///           ② 主分片里带 `.mtp.` 的张量（Qwen3.8-Flash-Next 把 MTP 并进主 shard，
-///              形如 `language_model.mtp.*`，无 sidecar、config 里也没有 num_nextn_predict_layers）
-///   - Vision：① `model-vision.safetensors` 独立文件 ② 主分片里的视觉张量
-///              （`model.visual.*` 或 `vision_tower.*` 两种前缀都见过）③ config.json 的 `vision_config`
-///   - Image：图像（媒体）模型分区，判定见 `isImageModelPackage`。mlx-serve 既能跑
-///            文本 LLM 也能跑图像扩散包，两类模型的可用参数集合**几乎不重叠**
-///            （--ctx-size / 前缀缓存 / MTP 对图像模型毫无意义，反过来 --ane-image /
-///            --w8a8 只对媒体 DiT 生效），所以按包类型做菜单门控与启动参数拼装。
+/// 两者都满足，菜单项才可用。
 struct ModelCaps {
-    var mtp: Bool = false
-    var vision: Bool = false
     /// dense FFN（非 MoE）。Splash --disable-ane 的 needs="dense_ffn" 门控用。
     /// 默认 true = fail open：包不在盘上/读不到 config 时不误置灰（与 flagAvailable
     /// 的 fail-open 纪律一致）；只有**探测到 MoE 证据**（config 的专家数键 /
     /// *.experts.* 张量）才判 false。GGUF 单文件无目录结构可探，同样 fail open。
     var denseFfn: Bool = true
-    /// 图像（媒体）模型包。默认 false = fail open：探不到包 / 读不到 config 时
-    /// **按文本模型处理**，保持既有 chat 行为分毫不变 —— 只有读到正向图像证据
-    /// （diffusers 管线 / config 的 image 分区）才判 true。
-    var isImage: Bool = false
 }
 /// 按路径缓存：菜单每次展开都重建，不能每次重读几十 MB 的 index.json。
 private var modelCapsCache: [String: ModelCaps] = [:]
-/// 包「量化身份」badge 缓存（见 packBadge）。与 modelCapsCache 同一理由、同一失效点：
-/// 菜单每次展开都会重建整份清单，不能每行都重读 config.json。
-private var packBadgeCache: [String: String] = [:]
-
 private func modelCaps(_ path: String) -> ModelCaps {
     if path.isEmpty { return ModelCaps() }
     if let hit = modelCapsCache[path] { return hit }
-    let fm = FileManager.default
     var caps = ModelCaps()
-
-    caps.mtp = fm.fileExists(atPath: (path as NSString).appendingPathComponent("mtp/weights.safetensors"))
-    caps.vision = fm.fileExists(atPath: (path as NSString).appendingPathComponent("model-vision.safetensors"))
 
     // 主分片张量名：只读 index.json 的 key（不碰权重本体），失败就保持已有结论。
     let indexPath = (path as NSString).appendingPathComponent("model.safetensors.index.json")
@@ -1554,21 +1275,15 @@ private func modelCaps(_ path: String) -> ModelCaps {
        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
        let wm = root["weight_map"] as? [String: Any] {
         for k in wm.keys {
-            if !caps.mtp, k.hasPrefix("mtp.") || k.contains(".mtp.") { caps.mtp = true }
-            if !caps.vision, k.contains(".visual.") || k.hasPrefix("vision_tower.") || k.contains(".vision_tower.") { caps.vision = true }
             // MoE 专家张量是 "非 dense" 的直接证据（各家族打包都带 .experts. 段）
             if caps.denseFfn, k.contains(".experts.") || k.hasPrefix("experts.") { caps.denseFfn = false }
-            if caps.mtp && caps.vision && !caps.denseFfn { break }
         }
     }
-    // 图像分区：两种打包风格（mlx-serve 自有 config.json 分区 / diffusers 管线）共用一份判定
-    caps.isImage = isImageModelPackage(at: URL(fileURLWithPath: path))
 
-    // config.json：vision_config 是视觉的最后一道保险（纯文本模型不会有它）；
-    // 专家数键（num_experts / num_local_experts / n_routed_experts）是 MoE 的另一路证据。
+    // config.json：专家数键（num_experts / num_local_experts / n_routed_experts）
+    // 是 MoE 的另一路证据。
     if let data = try? Data(contentsOf: URL(fileURLWithPath: (path as NSString).appendingPathComponent("config.json"))),
        let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        if !caps.vision, cfg["vision_config"] != nil { caps.vision = true }
         if caps.denseFfn {
             for key in ["num_experts", "num_local_experts", "n_routed_experts"] {
                 if let n = num(cfg[key]), n > 0 { caps.denseFfn = false; break }
@@ -1581,11 +1296,8 @@ private func modelCaps(_ path: String) -> ModelCaps {
 }
 
 /// 换模型/换引擎/改模型目录后调用，避免拿到上一个包的探测结果。
-/// packBadgeCache 一并清：它和 modelCapsCache 同为「按包路径缓存的盘上探测结果」，
-/// 失效点完全一致（换模型目录后旧路径的结论必然作废），分开清只会漏。
 func invalidateModelCapsCache() {
     modelCapsCache.removeAll()
-    packBadgeCache.removeAll()
 }
 // ==== MODEL-CAPS-END ====
 
@@ -1618,7 +1330,7 @@ private var hfHubDir: URL {
 /// 判定依据（真机包实测）：图像包根目录必有 model_index.json，JSON 含 `_class_name`
 /// （如 "QwenImage21Pipeline"）及 transformer/vae/scheduler 等组件键；LLM chat 包只有
 /// config.json（model_type / architectures），不会有 model_index.json。
-/// LLM 侧四处扫描（mlx list 兜底 / splash 托管目录 / 统一模型库根 / HF 缓存）共用这一份真相，
+/// LLM 侧各处扫描（splash 托管目录 / 统一模型库根 / HF 缓存）共用这一份真相，
 /// 防止图像权重（如 Qwen/Qwen-Image-2.1）泄漏进 chat 模型菜单。
 /// mfluxible 图像引擎自己的探测**不走这里**——它列图像包是正确行为。
 ///
@@ -1640,7 +1352,7 @@ private func isDiffusionPipelinePackage(at dir: URL) -> Bool {
 ///   ① 图像扩散包（`Qwen/Qwen-Image-2.1`）：归 mfluxible 图像引擎，不该进 splash 菜单；
 ///   ② HF 缓存容器（`hf-hub/models--Qwen--Qwen-Image-2.1`，只有 refs/ + snapshots/）：
 ///      真实权重在快照子目录里，容器自身没有可加载载荷；且 HF 缓存布局由第 2 步
-///      （`models--<owner>--<name>`）专门解析（还要进快照判 `isVmlxNativePackage`），
+///      （`models--<owner>--<name>`）专门解析（还要进快照判 `isJangNativePackage`），
 ///      在这里再收一次只会得到一条加载不了的条目；
 ///   ③ 草稿头 / 投机解码头（`RadixArk/Qwen4-35B-A3B-Dflash2`）：由引擎自动搭配目标模型
 ///      使用，本身不是可独立服务的目标模型，正经入口是 `cfg.draftModel`（Custom draft model）；
@@ -1661,14 +1373,14 @@ private func isDiffusionPipelinePackage(at dir: URL) -> Bool {
 /// 名字类规则可以直接用 `isDraftHeadEntryName` 判容器名（容器名就是真实模型名，
 /// 且不依赖 `refs/main` —— 只落了 snapshots、没写 refs/main 的条目也要拦住）。
 ///
-/// **fail-open 纪律**（与 `packBadge` / `modelCaps` 一致）：目录读不到 / IO 失败一律返回 true
+/// **fail-open 纪律**（与 `modelCaps` 一致）：目录读不到 / IO 失败一律返回 true
 /// （保留列出）。读不到不等于「确认没有模型文件」，不能因为一次权限失败就把模型从菜单里
 /// 抹掉 —— 让用户彻底选不到自己下好的包，比多列一个垃圾条目严重得多。
 private func isServableSplashPackage(at dir: URL, entryName: String) -> Bool {
     let fm = FileManager.default
 
     // ① 图像扩散包：复用 isDiffusionPipelinePackage，本文件对「是不是 diffusers 包」
-    //    只有一份真相（isImageModelPackage / packBadge 也走它），绝不另造第二份判定。
+    //    只有一份真相，绝不另造第二份判定。
     if isDiffusionPipelinePackage(at: dir) { return false }
 
     let lowerName = entryName.lowercased()
@@ -1701,7 +1413,7 @@ private func isServableSplashPackage(at dir: URL, entryName: String) -> Bool {
     }
     let hasConfig      = lowered.contains { $0 == "config.json" }
     let hasSafetensors = lowered.contains { $0.hasSuffix(".safetensors") }
-    // 部分 mlx 量化包用 .npz 权重（无 safetensors）：与 safetensors 同等地位，
+    // 部分量化包用 .npz 权重（无 safetensors）：与 safetensors 同等地位，
     // 否则会被当空包隐藏。
     let hasNPZ         = lowered.contains { $0.hasSuffix(".npz") }
     // Splash 自有布局（*-Splash 包）用 layout.json / manifest.json 声明分片，
@@ -1709,7 +1421,7 @@ private func isServableSplashPackage(at dir: URL, entryName: String) -> Bool {
     let hasSplashLayout = lowered.contains { $0 == "layout.json" || $0 == "manifest.json" }
 
     // 三种可独立服务的形态任一成立即保留：
-    //   GGUF 单文件 / 分片、mlx-serve 原生包（config.json + 权重）、Splash 自有布局。
+    //   GGUF 单文件 / 分片、原生模型包（config.json + 权重）、Splash 自有布局。
     // 「只有权重没有 config.json」是组件目录（text_encoder / vae）的特征，
     // 单独一份权重文件不构成可加载的模型包。
     return hasGGUF || (hasConfig && (hasSafetensors || hasNPZ)) || hasSplashLayout
@@ -1759,18 +1471,20 @@ private func isRegularFile(at url: URL) -> Bool {
     return !isDir.boolValue
 }
 
-/// 是否为 **vMLX 原生包**（JANG 量化包 / vMLX 定制包）。
+/// 是否为 **JANG 原生包**（JANG 量化包 / 定制包）。
 ///
 /// 判据：包根带 `jang_config.json`（JANG 的采样/思考/上下文预设）
-/// 或 `vmlx_mtp_tuning.json`（原生 MTP 调参档）。这两个文件属 vMLX / JANG
-/// 生态专有，通用 mlx-community 包与 splash 包都没有 —— 真机实测
-/// `~/Models` 下 6 个实体包 + 5 个 HF 缓存包里**只有 Ornith 命中**。
+/// 或 `vmlx_mtp_tuning.json`（原生 MTP 调参档）。这两个文件属 JANG 生态专有，
+/// 通用包与 splash 包都没有。
 ///
-/// **为什么放在文件作用域**：它有两个调用面 —— vMLX 菜单（AppDelegate 方法体）与
+/// splash 的模型清单要用它把这类包排除掉：它们没在 splash 转换过，
+/// 列进菜单只会让用户选到一个起不来的服务。
+///
+/// **为什么放在文件作用域**：它有两个调用面 —— splash 模型清单（AppDelegate 方法体）与
 /// 顶层的 `--models` 诊断分支。后者在 AppDelegate 之外，够不到 `private` 成员
 /// （`isServableSplashPackage` / `isDiffusionHFCacheEntry` 本来就是自由函数，正是这个原因）；
 /// 而「诊断与菜单必须是同一份真相」是这条判定存在的意义，所以两侧共用同一份实现。
-private func isVmlxNativePackageDir(_ dir: URL) -> Bool {
+private func isJangNativePackageDir(_ dir: URL) -> Bool {
     let fm = FileManager.default
     if fm.fileExists(atPath: dir.appendingPathComponent("jang_config.json").path) { return true }
     if fm.fileExists(atPath: dir.appendingPathComponent("vmlx_mtp_tuning.json").path) { return true }
@@ -1778,8 +1492,7 @@ private func isVmlxNativePackageDir(_ dir: URL) -> Bool {
 }
 
 /// HF 缓存条目 → 当前快照目录（`refs/main` 指向的那份）。读不到返回 nil。
-/// 与 `VmlxConfig.resolvedModelArg` 同一套解析规则（refs/main 必须 trim）。
-/// 文件作用域的理由同上（菜单与 `--models` 诊断共用）。
+/// 文件作用域的理由见 `isJangNativePackageDir`（菜单与 `--models` 诊断共用）。
 private func hfCacheSnapshotDir(_ entryDir: URL) -> URL? {
     let refs = entryDir.appendingPathComponent("refs/main")
     guard let commit = (try? String(contentsOfFile: refs.path))?
@@ -1810,172 +1523,6 @@ private func isDiffusionHFCacheEntry(_ entryDir: URL) -> Bool {
     return false
 }
 
-/// 目录是否为 **mlx-serve 的图像（媒体）模型包**。真机两种打包风格都要认：
-///   ① mlx-serve 自有分区包（ddalcu/MiniMax-H3-Image-MLX-Serve-8bit）：config.json 里
-///      `"partition": "image"`，或 `"tasks": ["t2i", "edit"]`；
-///   ② diffusers 布局（Qwen/Qwen-Image-2.1）：根有 model_index.json 含 `_class_name`
-///      —— 直接复用 `isDiffusionPipelinePackage`，绝不另造第二份判定（单一真相）。
-///
-/// fail-open 纪律（与 modelCaps 其余项一致）：读不到 / 解析失败 / 无图像证据 → false，
-/// 即「按文本模型处理」。这样图像门控永远不会误伤 chat 模型的既有行为。
-private func isImageModelPackage(at dir: URL) -> Bool {
-    if isDiffusionPipelinePackage(at: dir) { return true }
-    guard let data = try? Data(contentsOf: dir.appendingPathComponent("config.json")),
-          let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-    if let partition = cfg["partition"] as? String, partition.lowercased() == "image" { return true }
-    // tasks 是 mlx-serve 图像包声明的用途集合（t2i = text-to-image，edit = 图像编辑）。
-    // 只认这几个明确的图像用途字面量，避免把别的分区（audio/video）误判成图像。
-    if let tasks = cfg["tasks"] as? [Any] {
-        let imageTasks: Set<String> = ["t2i", "text-to-image", "edit", "image-edit"]
-        for t in tasks {
-            if let s = t as? String, imageTasks.contains(s.lowercased()) { return true }
-        }
-    }
-    return false
-}
-
-/// 模型清单条目名 → 包目录。
-/// `mlx-serve list` 给的是 `org/repo` 短名，盘上落在 `<模型目录>/<org>/<repo>`；
-/// Custom 入口也允许直接填绝对路径，所以带 "/" 的原样用（与
-/// `MLXConfig.resolvedModelPath` 同一口径，只是那边多了「不存在就退回按需加载」的语义，
-/// 这里只负责拼路径、存在性交给调用方判）。
-private func mlxPackageDir(_ name: String) -> URL {
-    if name.hasPrefix("/") { return URL(fileURLWithPath: name) }
-    return mlxModelsDir.appendingPathComponent(name)
-}
-
-/// 给菜单条目用的**量化身份 badge**（简短英文串，空串 = 不加 badge）。
-///
-/// 为什么需要它：mlx-serve 的立场是 "any MLX model with a supported architecture"，
-/// 官方 registry 里既收自家转换包、也收上游原始包 —— 所以**不做白名单过滤**
-/// （过滤会与官方立场冲突，也违反 @4670 的纪律「只列 `list` 实际输出的包」）。
-/// 但两者的内存代价差一倍（Qwen-Image-2.1：上游 BF16 实测峰值 30.35 GB vs
-/// 官方 8bit 转换包 README 声明 12.95 GB），用户在菜单里看不出区别就会踩坑。
-/// badge 就是这个「一眼可辨」：
-///   有量化 + 有位宽    → "MLX 4-bit" / "MLX 8-bit"（位宽为整数不带小数，浮点按 %.1f）
-///   有 quantization 无位宽键 → "MLX quantized"
-///   无根 config.json **且有 model_index.json** → "upstream BF16"（上游 diffusers 原始包，
-///                                              引擎能加载但未量化）
-///   其它一切情形        → ""（不加 badge）
-///
-/// 位宽键有两种写法，必须都认：自家 iQ/8bit 包用 `bits`，而官方
-/// `ddalcu/Qwen-Image-2.1-MLX-Serve-8bit` 用 `dit_bits` / `te_bits`（DiT 与 text
-/// encoder 分别量化）。只认 `bits` 会让那个官方包漏判成 upstream BF16 —— 恰好是最不该误标的一个。
-///
-/// **fail-open 纪律**（与 `ModelCaps.isImage` / `flagAvailable` 一致）：探测失败一律返回空串。
-/// "upstream BF16" 是个带贬义的判断（= 没量化、吃双倍内存），误标比不标更糟，
-/// 所以判它需要**两个条件同时成立**：包目录存在、根目录没有 config.json，
-/// **且**根目录确有 `model_index.json`（diffusers 管线的标志文件，正向证据）。
-/// 「没有 config.json」只是必要条件而非充分条件 —— Splash 专属布局
-/// （`incoai/*-Splash`：layout.json / manifest.json / target/ / draft/）、GGUF 单文件、
-/// 以及任何未知布局同样没有根 config.json，它们**不是** diffusers 上游包，
-/// 绝不能被扣上这个帽子。没有正向证据就返回空串。
-/// 同理：目录读不到 / JSON 解析失败 / 有 config.json 但无 quantization，全部不标。
-private func packBadge(_ dir: URL) -> String {
-    let path = dir.path
-    if path.isEmpty { return "" }
-    if let hit = packBadgeCache[path] { return hit }
-
-    let fm = FileManager.default
-    var isDir: ObjCBool = false
-    // 第一道 fail-open：包目录本身探不到（未下载 / GGUF 单文件 / 权限问题）→ 不标。
-    // 注意这里绝不能顺手判成 upstream BF16：读不到不等于「确认没有 config.json」。
-    guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
-        packBadgeCache[path] = ""
-        return ""
-    }
-
-    let cfgURL = dir.appendingPathComponent("config.json")
-    // 第二道：根 config.json 不在。但「不在」**不足以**判 upstream BF16 —— 还需要
-    // 正向证据 model_index.json（diffusers 管线的标志文件，含 `_class_name`）。
-    // 复用 isDiffusionPipelinePackage 而不是自己再 fileExists 一次：本文件对
-    // 「是不是 diffusers 包」只有一份真相（isImageModelPackage 也走它），
-    // 另造第二份判定迟早会与它分叉。它比裸 fileExists 更严（还要求 JSON 可解析、
-    // _class_name 非空），解析失败即 fail-open 不标，与本函数的纪律一致。
-    // 反例：incoai/*-Splash（layout.json / manifest.json / target/ / draft/）同样没有
-    // 根 config.json，但它不是 diffusers 上游包 —— 没有 model_index.json，必须不标。
-    if !fm.fileExists(atPath: cfgURL.path) {
-        let badge = isDiffusionPipelinePackage(at: dir) ? "upstream BF16" : ""
-        packBadgeCache[path] = badge
-        return badge
-    }
-
-    // 第三道：config.json 在但读不出/解析不了 → 不标（不能因为一次 IO 失败就扣帽子）。
-    guard let data = try? Data(contentsOf: cfgURL),
-          let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-        packBadgeCache[path] = ""
-        return ""
-    }
-    // 第四道：没有 quantization 字典（未量化的 mlx-serve 自有包）→ 判据不适用，不标。
-    guard let q = cfg["quantization"] as? [String: Any] else {
-        packBadgeCache[path] = ""
-        return ""
-    }
-
-    let badge: String
-    // bits（iQ-MLX / 8bit 包）优先，缺失退回 dit_bits（官方 Qwen-Image-2.1 转换包）。
-    if let bits = num(q["bits"]) ?? num(q["dit_bits"]), bits > 0 {
-        // 整数位宽不带小数点（4 → "4-bit"）；非整数按一位小数（4.7 → "4.7-bit"）。
-        let width = (bits == bits.rounded()) ? String(Int(bits.rounded())) : String(format: "%.1f", bits)
-        badge = "MLX \(width)-bit"
-    } else {
-        badge = "MLX quantized"
-    }
-    packBadgeCache[path] = badge
-    return badge
-}
-
-/// 目录是否「看起来是模型包」：根有 config.json / model_index.json，或任一 *.safetensors。
-/// 供目录扫描兜底（mlx-serve list 失败时）排除**非模型目录**——用户可能把无关目录
-/// 放进模型库（如 WorkBuddy/files），旧逻辑只因它在 <models>/<owner>/ 下就当成幻影
-/// 模型混进菜单。注意这是「正向证据」判定而非完整性判定：incoai 死包（manifest.json
-/// 布局）三种 marker 都没有，同样不收——它本来就无法被 LLM 引擎加载。
-private func looksLikeModelPackage(at dir: URL) -> Bool {
-    let fm = FileManager.default
-    if fm.fileExists(atPath: dir.appendingPathComponent("config.json").path) { return true }
-    if fm.fileExists(atPath: dir.appendingPathComponent("model_index.json").path) { return true }
-    if let entries = try? fm.contentsOfDirectory(atPath: dir.path),
-       entries.contains(where: { $0.hasSuffix(".safetensors") }) { return true }
-    return false
-}
-/// 模型清单里的一个条目：名字 + 它属于哪个**服务分区**。
-///
-/// 为什么需要 kind：mlx-serve 一个引擎同时服务文本模型和图像模型，两者的可用参数
-/// 集合几乎不重叠（见 ModelCapGate.chatOnly / .imageOnly）。菜单必须**分组显示**：
-/// 上一版的做法是把 image 直接过滤掉（防止图像权重泄漏进 LLM 菜单），
-/// 但那样用户就**根本选不到**图像模型了。分组是两边都要的解：既不混排
-/// （分组隔离，不会把图像包当成 chat 模型误选），又能选到。
-///
-/// splash / mfluxible 两个引擎的清单不分类型（splash 只服务文本，mfluxible 只服务图像），
-/// 统一标 `.chat` / `.image` 但渲染时不分组 —— 分组只对 mlx 生效。
-struct ModelEntry {
-    /// 清单上的名字（org/repo，或 mfluxible 的模型 key）
-    var name: String
-    /// 服务分区（判定依据：`mlx-serve list` 的 TYPE 列，兼容无 TYPE 的老输出时退回包 marker）
-    var kind: ModelKind
-}
-
-/// 模型的服务分区。只用三个值 —— 引擎 TYPE 列里 embedding/vision/audio/text
-/// 对 LLM 菜单而言全部归入 `other`（不进任何一组）：那些类型两个 LLM 引擎都跑不了，
-/// 列出来只会让用户选到一个起不来的服务。
-enum ModelKind {
-    /// 文本生成（TYPE = chat / completion）
-    case chat
-    /// 图像生成（TYPE = image）
-    case image
-    /// 其它类型（embedding / vision / audio / text）：不进 LLM 菜单
-    case other
-
-    /// `mlx-serve list` 的 TYPE 列 → 分区。未知类型归 other（宁缺毋滥，
-    /// 引擎以后新增的类型不会默默混进 chat 组 —— 与上一版白名单纪律一致）。
-    init(listType raw: String) {
-        switch raw.lowercased() {
-        case "chat", "completion": self = .chat
-        case "image":              self = .image
-        default:                   self = .other
-        }
-    }
-}
 // ==== MODEL-KIND-END ====
 // ==== MFLUXIBLE-MODELS-BEGIN ====
 /// mfluxible 的「本机已下载模型」探测。**与两个 LLM 引擎同一原则：只列本机真有的，
@@ -1993,8 +1540,17 @@ enum ModelKind {
 /// 主线程只读缓存。缓存未就绪时返回空列表，由 modelItems 显示 "(no downloaded models)"，
 /// 一秒内自动补上真实清单。
 enum MfluxibleModels {
-    /// 清单缓存复用 installedModels 的 60 秒口径（模型库很少变）。
-    static let minInterval: TimeInterval = 60.0
+    /// 清单缓存的节流窗口。**5 分钟**（1.8.0 起，原 60 秒）。
+    ///
+    /// 每次探测都要 spawn 一个 mfluxible venv 的 python 子进程（实测 0.22 秒退出、
+    /// 峰值 84 MB），它 `from mfluxible.models import MODELS` + `from mflux.models...`
+    /// —— 这就是活动监视器里"经常突然冒出来一个 python"的来源。
+    ///
+    /// 60 秒一次属于过度轮询：模型库（~/.mfluxible 与 HF 缓存里的扩散包）只在用户
+    /// 主动下载/删除时才变，一分钟一探换不来任何可感知的及时性，只换来噪音。
+    /// 5 分钟仍能覆盖"用户刚下完模型就要在菜单里选"的常见节奏；真的急着看，
+    /// 切页签或重开菜单会走 invalidate() 强制重探，不受这个窗口限制。
+    static let minInterval: TimeInterval = 300.0
 
     private static var cache: [String] = []
     private static var lastProbeAt = Date.distantPast
@@ -2469,451 +2025,7 @@ enum MfluxibleCompat {
 
 // MARK: - 配置
 
-/// mlx-serve 的专属设置。
-///
-/// 和 Splash 的参数几乎不重叠（MLX 有 --kv-quant / --prefix-cache-disk / --drafter，
-/// 没有 --max-cache-disk / --max-image-pixels 等），所以按"每引擎一套"分开存，
-/// 切引擎时各自带出上次的配置，互不干扰。
-struct MLXConfig: Codable {
-    /// 模型路径或 `org/repo`。留空 = 不传 --model，走按需加载整个模型库
-    var model: String = ""
-    var port: String = "11234"
-    /// 监听地址。默认只绑本机。
-    ///
-    /// **不能用引擎默认值**：mlx-serve 的默认是 `0.0.0.0`，它自己的启动日志就会警告
-    /// "reachable by every device on the network this Mac is on"。Splash 那边默认是
-    /// 127.0.0.1，两个引擎必须一致 —— 否则一换引擎，服务就悄悄暴露到局域网上去了。
-    /// 想局域网共享就显式选 0.0.0.0（此时务必同时设 API Key）。
-    var host: String = "127.0.0.1"
-    var ctxSize: String = ""
-    /// KV 缓存量化：off / 4 / 8
-    var kvQuant: String = "off"
-    /// 前缀缓存落 SSD，如 "10GB"。留空=关闭（引擎默认 off）。
-    /// 本机默认 32GB：75GB 级模型频繁重启，SSD 层让前缀跨重启存活
-    /// （官方实测 11K-token 重启 TTFT 5.9s → 0.7s），是本次升级最大的单点收益之一。
-    var prefixCacheDisk: String = "32GB"
-    /// 前缀缓存的**内存层**字节预算。引擎默认只有 2GB（hybrid/sliding-ring/qwen4_exp
-    /// 会自动抬到会话工作上下文若更大）—— 大内存机器显式加大能显著提高命中率。
-    /// 本机默认 16GB（用户实跑验证过的值）。
-    var prefixCacheMem: String = "16GB"
-    /// 前缀缓存的 LRU 条数上限（26.11.3 文档写 auto，具体算法待确认）。
-    /// 和上面那个是同一缓存的两个维度；字节预算已是主控，此项隐藏。
-    var prefixCacheEntries: String = ""
-    /// 常驻模型数上限（引擎默认 3）。本机默认 1：单个 Flash-Next 就 ~75GB，
-    /// 128GB 装不下第二个大模型，设 1 避免 LRU 反复驱逐/重载（每次重载数十秒）。
-    var maxResidentModels: String = "1"
-    /// 所有常驻模型的**总**内存上限。留空用引擎默认
-    /// （26.11.3 起 auto = GPU working-set limit；旧版是 wired limit 的 80%，语义已放宽）
-    var maxResidentMem: String = ""
-    var idleEvictSecs: String = ""
-    var noVision: Bool = false
-    /// 已废弃：--metrics 现在强制打开（运行信息栏依赖它），菜单里不再暴露。
-    /// 保留字段只是为了不破坏老配置文件的解码。
-    var metrics: Bool = false
-    var apiKey: String = ""
-    /// Prompt Lookup Decoding（引擎默认开）
-    var enablePLD: Bool = true
-    /// MTP 投机解码，三态：
-    ///   "auto" = 不传 flag，完全交给引擎默认
-    ///   "on"   = 显式 `--mtp`
-    ///   "off"  = 显式 `--no-mtp`
-    /// 默认 "on"：菜单里既然给了这一项，用户的合理预期就是"我选了开，它就开"；
-    /// 旧配置的 noMTP=true 会迁移成 "off"，noMTP=false 迁移成 "on"（见 init(from:)）。
-    /// **26.10.1 起的语义变化**：`--mtp` 成了显式 no-op（帮助原文 "No-op: a loaded
-    /// MTP head drafts by default, dense or MoE"）—— MoE 模型现在也默认开 MTP，
-    /// "auto" 与 "on" 在新引擎上实际等价；关掉仍然只有 `--no-mtp` 一条路。
-    /// 继续显式传 `--mtp` 是为了兼容 26.9.x 及更早（那里 MoE 默认关、必须显式开）。
-    var mtpMode: String = "on"
-    /// --drafter：Gemma 4 assistant 或 DFlash block-drafter 的目录
-    var drafter: String = ""
-    /// 手动指定模型目录（空 = 自动发现）。兜住 --model-dir 指到别处的情况
-    var modelDir: String = ""
-
-    // ── 以下字段并非都是 26.10.1 新增：实测 26.9.6 已支持 mtpDepth / maxMtpCtx /
-    // noDecodeAttnQuant / ggufEngine / lanShare / lanDiscover / reasoningBudget /
-    // noPreventSleep / skipMemPreflight / osReserveGib / dspark，真正随 26.10.1 才有的
-    // 只有 pleGpu / mtpGreedyTail / mlxGguf 三项。统一走 flagAvailable 门控，
-    // 所以老引擎会自动降级为不传，不必区分版本号 ──
-    /// --ple-gpu：Qwen3.8-Flash-Next 专属 —— 把 ~30GB 的 n-gram PLE 表常驻 GPU，
-    /// 换几个百分点的 prefill/decode 提速；关 = 按需从 mmap 文件读行。
-    /// 128GB 机器也未必"无痛"：实测本模型包的表就是 29.80 GiB，会算进 resident，
-    /// 叠加当前权重后可超出引擎默认 resident cap —— 勾之前要有心理准备。
-    var pleGpu: Bool = false
-    /// --mtp-greedy-tail：采样请求只有第一个草稿 token 走采样，其余 argmax。
-    /// 引擎默认关（exact 语义）；和 --mtp-typical 配对才划算，这里只给显式开入口。
-    var mtpGreedyTail: Bool = false
-    /// --mtp-depth <n>：每轮 MTP 最多草稿多少 token。留空 = 引擎自适应
-    /// （M5 NAX 上 EV 控制器最多 8，其余 6）；传值 = 硬上限。
-    var mtpDepth: String = ""
-    /// --max-mtp-ctx <n>：上下文超过 n 个 token 后关闭 MTP 投机（长上下文下
-    /// verify 的字节成本可能超过它省下的串行步数）。留空 = 无上限（引擎默认）。
-    var maxMtpCtx: String = ""
-    /// --no-decode-attn-quant：稠密注意力权重的有损 decode 量化（INT8 group-32 +
-    /// 末 20% 层 NVFP4）**自 26.9.6 起就默认 ON**（26.9.6 与 26.10.1 帮助原文逐字相同：
-    /// "Default ON; --no-… restores exact dense decode"）。这里只是给它留一个显式
-    /// 关断口 —— 并不是 26.10.1 引入的默认行为变化。
-    /// true = 显式传 --no-decode-attn-quant 回到精确稠密解码。
-    /// prefill 始终用稠密权重，此项只影响 decode/verify。
-    var noDecodeAttnQuant: Bool = false
-    /// --engine {auto|ds4|llama}：**仅对 .gguf 输入**的引擎选择器。
-    /// 留空 = auto（读文件元数据路由）；safetensors 模型永远走原生 MLX、忽略此项。
-    var ggufEngine: String = ""
-    /// --mlx-gguf：EXPERIMENTAL，用 MLX 本体（lib/mlx-serve-gguf）而非 llama.cpp 服务 .gguf
-    var mlxGguf: Bool = false
-    /// --lan-share <all|id,...>：Bonjour 广播 + 局域网按需推理。留空 = 不传（关）。
-    /// 注意帮助原文的隐私提示：共享模型的 prompt 对本机可见。
-    var lanShare: String = ""
-    /// --lan-discover：发现局域网里其它 mlx-serve 共享的模型（显示为 <id>@<peer> 并代理）
-    var lanDiscover: Bool = false
-    /// --reasoning-budget <n>：每请求思考 token 上限。留空 = 不限量（引擎默认）。
-    var reasoningBudget: String = ""
-    /// --no-prevent-sleep：允许 Mac 在推理/加载期间空闲休眠（默认会阻止空闲睡眠；
-    /// 显示器睡眠本来就一直允许）。与 Amphetamine 的电源策略是叠加关系。
-    var noPreventSleep: Bool = false
-    /// --skip-mem-preflight：绕过"剩余内存放不下就拒绝加载"的保守预检。
-    /// 128GB 机器装 100G 级模型被误拒时的出口；真超卖会硬崩，只给手动入口。
-    var skipMemPreflight: Bool = false
-    /// --os-reserve-gib <n>：内存规划永远留给 macOS 的空闲余量。
-    /// 引擎默认 = RAM 的 1/8（限 2-8GB）；0 关闭预留。留空 = 不传，用引擎默认。
-    var osReserveGib: String = ""
-    /// --dspark：DeepSeek-V4 的 DSpark 草稿级（默认关，常驻约 11GB）。
-    /// 只对服务 DeepSeek-V4（含 ds4 引擎的 GGUF）有意义。
-    /// 26.11.3 起自带 stage 的包（如 Pruned192）默认就跑 DSpark，此 flag 主要面向旧包。
-    var dspark: Bool = false
-
-    // ── mlx-serve 26.11.x 新增。仅 noPlugins 外露（插件排障开关）；
-    // 其余为"隐藏"项：不进菜单，但字段/门控/拼装保留，手改 config.json 仍生效
-    // （与 Splash 隐藏项同一纪律：隐藏 ≠ 删字段，init(from:) 逐字段回退必须保住）──
-    /// --no-plugins：本次运行不加载 ~/.mlx-serve/plugins/ 的外部插件（排障开关）。
-    /// 26.11.3 把 EXL3 等移为独立插件，插件问题需要显式关断口。
-    var noPlugins: Bool = false
-    /// --shutdown-persist-secs <n>：SIGTERM 后最多 n 秒写完 SSD 层未落盘 slice
-    /// （引擎默认 45；0=关闭）。留空=不传。Service.stop 的等待窗口跟随此值（单一真相）。
-    var shutdownPersistSecs: String = ""
-    /// --ane：整模型搬 ANE（仅 dense qwen3_5/Qwen3，≤64K，首次编译数分钟）。
-    /// 与 Splash 的 ANE FFN **拆分**是两种机制；本机 40 核 GPU 是强项，隐藏。
-    var ane: Bool = false
-    /// --ane-slots <n>：每个 ANE 模型的并发槽（1..4，共享权重、各自 KV）。依赖 --ane。
-    var aneSlots: String = ""
-    /// --int8-qk：有损 prefill 注意力量化（仅 NAX GPU；Flash-Next >2K 走稀疏注意力不经此路径）。
-    var int8Qk: Bool = false
-    /// --w8a8 / --no-w8a8 三态（""/"on"/"off"）：仅媒体模型（Image/video/music/3D），
-    /// 与文本 LLM 无关，隐藏。
-    var w8a8: String = ""
-    /// --lm-head-mxfp8 / --no-… 三态：有损 MXFP8 LM head；Mac 需显式 opt-in 且本机未实测。
-    var lmHeadMxfp8: String = ""
-    /// --mtp-min-depth <n>：自适应控制器下界（默认 1，抬高只会强迫无效草稿）。
-    var mtpMinDepth: String = ""
-    /// --mtp-max-depth <n>：旧 --mtp-depth 的新拼写（26.11.3，旧拼写降为 deprecated 别名）。
-    /// 老配置的 mtpDepth 在解码层迁移到这里；留空 = 引擎自适应（M5 NAX 上最多 8）。
-    var mtpMaxDepth: String = ""
-    /// --dist {pipeline|tensor}：双机 Thunderbolt 5 RDMA（需第二台 Mac，本机单台，隐藏）。
-    var dist: String = ""
-    /// --dist-model <path>：双机共同服务的模型（留空 = --model）。
-    var distModel: String = ""
-    /// --dist-coordinator <IP:PORT>：worker 拨入的本机地址。
-    var distCoordinator: String = ""
-    /// --dist-device <rdma_enX>：RDMA 端口。
-    var distDevice: String = ""
-    /// --dist-split <n>：pipeline 模式下本机保留的层数。
-    var distSplit: String = ""
-    /// --no-prefix-cache-ram：即使配了 SSD 也关掉前缀缓存 RAM 层（与本机大内存高命中策略相反）。
-    var noPrefixCacheRam: Bool = false
-    /// --warmup-full：就绪前编译全部 Metal kernel（基准测试用，首次加载变慢）。
-    var warmupFull: Bool = false
-    /// --llama-mtp-drafts <n>：GGUF 带 MTP 头时每轮草稿数（默认 2；0=off）。
-    var llamaMtpDrafts: String = ""
-    /// --llama-ubatch <n>：libllama ubatch（默认 512；1024–2048 prefill 更快但更吃 scratch）。
-    var llamaUbatch: String = ""
-    /// --ablation-profiles <dir> / --ablation-key-file <path>：定向消融（研究用，二者必须成对）。
-    var ablationProfiles: String = ""
-    var ablationKeyFile: String = ""
-    /// --wired-margin-gib <n>：wired 内存余量（2..32，源码隐藏旋钮，非公开契约）。
-    var wiredMarginGib: String = ""
-
-    // ── 图像（媒体 DiT）模型专属参数。mlx-serve 同一引擎既能跑 chat 也能跑图像，
-    // 但图像模型的可用旋钮与文本模型几乎不重叠。三项都只在**当前选中的包是图像模型**
-    // 时才拼进命令行（见 serveArguments 的 isImage 分支），chat 模型下即使手改了
-    // config.json 也不会被传 —— 避免把媒体路径的开关白塞给文本模型。──
-    /// --ane-image：把图像 DiT 每个 block 的 MLP 拿一份到神经引擎（ANE）与 GPU 并行跑。
-    /// int8/fp16 **有损**，默认关；帮助原文点名支持 Krea / MiniMax-H3 / ACE-Step。
-    /// 首次请求校准一次 share（约 1s）并复用；放不下那份副本的模型引擎会按名拒绝。
-    var aneImage: Bool = false
-    /// --ane-split <f>：强制媒体 offload 的 ANE 份额（0..1），不按模型校准。
-    /// 留空 = 不传，用引擎校准出来的份额（校准值通常更贴合本机）。
-    var aneSplit: String = ""
-    /// --max-concurrent <n>：请求队列规模（n + 32 个等待后新请求阻塞），引擎默认 1。
-    /// 留空 = 不传 = 默认 1。图像生成是单次秒级的重活，并发拉高只会抢同一块显存。
-    var maxConcurrent: String = ""
-
-    init() {}
-
-    /// 同 Config：任一字段缺失都退回默认，不整体丢弃
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        model             = (try? c.decode(String.self, forKey: .model)) ?? model
-        port              = (try? c.decode(String.self, forKey: .port)) ?? port
-        // 空串是早期版本留下的"用引擎默认"，那等于 0.0.0.0 —— 迁移成只绑本机。
-        // 光改字段默认值救不了已有配置（它们存的是显式的空串）。
-        let rawHost = (try? c.decode(String.self, forKey: .host)) ?? host
-        host = rawHost.isEmpty ? "127.0.0.1" : rawHost
-        ctxSize           = (try? c.decode(String.self, forKey: .ctxSize)) ?? ctxSize
-        kvQuant           = (try? c.decode(String.self, forKey: .kvQuant)) ?? kvQuant
-        prefixCacheDisk   = (try? c.decode(String.self, forKey: .prefixCacheDisk)) ?? prefixCacheDisk
-        prefixCacheMem    = (try? c.decode(String.self, forKey: .prefixCacheMem)) ?? prefixCacheMem
-        prefixCacheEntries = (try? c.decode(String.self, forKey: .prefixCacheEntries)) ?? prefixCacheEntries
-        maxResidentModels = (try? c.decode(String.self, forKey: .maxResidentModels)) ?? maxResidentModels
-        maxResidentMem    = (try? c.decode(String.self, forKey: .maxResidentMem)) ?? maxResidentMem
-        idleEvictSecs     = (try? c.decode(String.self, forKey: .idleEvictSecs)) ?? idleEvictSecs
-        noVision          = (try? c.decode(Bool.self, forKey: .noVision)) ?? noVision
-        metrics           = (try? c.decode(Bool.self, forKey: .metrics)) ?? metrics
-        apiKey            = (try? c.decode(String.self, forKey: .apiKey)) ?? apiKey
-        enablePLD         = (try? c.decode(Bool.self, forKey: .enablePLD)) ?? enablePLD
-        // 老配置迁移：noMTP（旧版只有负向开关）→ mtpMode 三态。
-        // 老配置显式存了 noMTP=true 就尊重它（"off"）；否则一律 "on" ——
-        // 因为旧版根本没有"开 MTP"的能力，noMTP=false 只表示"没去关"，不代表用户想关。
-        // 用独立的 LegacyKeys 容器读旧键：noMTP 已不是字段，不能进合成 CodingKeys，
-        // 否则保存时会把废弃键写回配置文件。
-        let lc = try decoder.container(keyedBy: LegacyKeys.self)
-        if let legacy = try? lc.decode(Bool.self, forKey: .noMTP) {
-            mtpMode = legacy ? "off" : "on"
-        }
-        mtpMode           = (try? c.decode(String.self, forKey: .mtpMode)) ?? mtpMode
-        drafter           = (try? c.decode(String.self, forKey: .drafter)) ?? drafter
-        modelDir          = (try? c.decode(String.self, forKey: .modelDir)) ?? modelDir
-        // 26.10.1 新增字段：老配置没有这些键，一律退回默认（等价于"不传新 flag"）
-        pleGpu            = (try? c.decode(Bool.self, forKey: .pleGpu)) ?? pleGpu
-        mtpGreedyTail     = (try? c.decode(Bool.self, forKey: .mtpGreedyTail)) ?? mtpGreedyTail
-        mtpDepth          = (try? c.decode(String.self, forKey: .mtpDepth)) ?? mtpDepth
-        maxMtpCtx         = (try? c.decode(String.self, forKey: .maxMtpCtx)) ?? maxMtpCtx
-        noDecodeAttnQuant = (try? c.decode(Bool.self, forKey: .noDecodeAttnQuant)) ?? noDecodeAttnQuant
-        ggufEngine        = (try? c.decode(String.self, forKey: .ggufEngine)) ?? ggufEngine
-        mlxGguf           = (try? c.decode(Bool.self, forKey: .mlxGguf)) ?? mlxGguf
-        lanShare          = (try? c.decode(String.self, forKey: .lanShare)) ?? lanShare
-        lanDiscover       = (try? c.decode(Bool.self, forKey: .lanDiscover)) ?? lanDiscover
-        reasoningBudget   = (try? c.decode(String.self, forKey: .reasoningBudget)) ?? reasoningBudget
-        noPreventSleep    = (try? c.decode(Bool.self, forKey: .noPreventSleep)) ?? noPreventSleep
-        skipMemPreflight  = (try? c.decode(Bool.self, forKey: .skipMemPreflight)) ?? skipMemPreflight
-        osReserveGib      = (try? c.decode(String.self, forKey: .osReserveGib)) ?? osReserveGib
-        dspark            = (try? c.decode(Bool.self, forKey: .dspark)) ?? dspark
-        // 26.11.x 新增字段：老配置缺键一律退回默认（= 不传新 flag，行为与升级前一致）
-        noPlugins         = (try? c.decode(Bool.self, forKey: .noPlugins)) ?? noPlugins
-        shutdownPersistSecs = (try? c.decode(String.self, forKey: .shutdownPersistSecs)) ?? shutdownPersistSecs
-        ane               = (try? c.decode(Bool.self, forKey: .ane)) ?? ane
-        aneSlots          = (try? c.decode(String.self, forKey: .aneSlots)) ?? aneSlots
-        int8Qk            = (try? c.decode(Bool.self, forKey: .int8Qk)) ?? int8Qk
-        w8a8              = (try? c.decode(String.self, forKey: .w8a8)) ?? w8a8
-        lmHeadMxfp8       = (try? c.decode(String.self, forKey: .lmHeadMxfp8)) ?? lmHeadMxfp8
-        mtpMinDepth       = (try? c.decode(String.self, forKey: .mtpMinDepth)) ?? mtpMinDepth
-        mtpMaxDepth       = (try? c.decode(String.self, forKey: .mtpMaxDepth)) ?? mtpMaxDepth
-        dist              = (try? c.decode(String.self, forKey: .dist)) ?? dist
-        distModel         = (try? c.decode(String.self, forKey: .distModel)) ?? distModel
-        distCoordinator   = (try? c.decode(String.self, forKey: .distCoordinator)) ?? distCoordinator
-        distDevice        = (try? c.decode(String.self, forKey: .distDevice)) ?? distDevice
-        distSplit         = (try? c.decode(String.self, forKey: .distSplit)) ?? distSplit
-        noPrefixCacheRam  = (try? c.decode(Bool.self, forKey: .noPrefixCacheRam)) ?? noPrefixCacheRam
-        warmupFull        = (try? c.decode(Bool.self, forKey: .warmupFull)) ?? warmupFull
-        llamaMtpDrafts    = (try? c.decode(String.self, forKey: .llamaMtpDrafts)) ?? llamaMtpDrafts
-        llamaUbatch       = (try? c.decode(String.self, forKey: .llamaUbatch)) ?? llamaUbatch
-        ablationProfiles  = (try? c.decode(String.self, forKey: .ablationProfiles)) ?? ablationProfiles
-        ablationKeyFile   = (try? c.decode(String.self, forKey: .ablationKeyFile)) ?? ablationKeyFile
-        wiredMarginGib    = (try? c.decode(String.self, forKey: .wiredMarginGib)) ?? wiredMarginGib
-        // 图像模型专属字段：老配置里根本没有这些键，逐字段回退默认值
-        // （= 不传图像 flag），与升级前行为一致；其它字段一个也不能丢。
-        aneImage          = (try? c.decode(Bool.self, forKey: .aneImage)) ?? aneImage
-        aneSplit          = (try? c.decode(String.self, forKey: .aneSplit)) ?? aneSplit
-        maxConcurrent     = (try? c.decode(String.self, forKey: .maxConcurrent)) ?? maxConcurrent
-        // 旧拼写迁移：--mtp-depth 在 26.11.3 改名 --mtp-max-depth（旧拼写仍收但告警）。
-        // 老配置只存了 mtpDepth：把值迁到新字段，拼装时优先新拼写、老引擎回退旧拼写。
-        if mtpMaxDepth.isEmpty, !mtpDepth.isEmpty { mtpMaxDepth = mtpDepth }
-    }
-
-    /// 已废弃、但老配置文件里仍可能出现的键。只用于**读**，绝不写回。
-    private enum LegacyKeys: String, CodingKey {
-        case noMTP
-    }
-
-    /// 拼出 mlx-serve 的启动参数。
-    /// 和 Splash 一样：**每个可选 flag 都先问引擎认不认识**，
-    /// 传了不认识的选项会 argparse 直接退出、服务起不来。
-    /// 模型为空时用 `serve` 子命令（按需加载整个库），否则用 `--serve` 标志形式。
-    /// mlx-serve 的 `--model` 收的是**目录路径**，不是库里的 `org/repo` 短名 ——
-    /// 而模型清单给的恰恰是短名（`mlx-serve list` 的输出就是 `org/repo`）。
-    /// 直接把短名喂给 `--model`，引擎会当成相对路径去找，启动即 `error: FileNotFound`。
-    ///
-    /// 所以：绝对路径原样用；短名解析成 `<模型目录>/<org>/<repo>`；
-    /// 解析出来的目录不存在就退化成不带 --model 的 `serve`（按需加载），
-    /// 这样至少服务能起来，而不是死在启动阶段。
-    var resolvedModelPath: String {
-        if model.isEmpty { return "" }
-        if model.hasPrefix("/") { return model }
-        let p = mlxModelsDir.appendingPathComponent(model).path
-        return FileManager.default.fileExists(atPath: p) ? p : ""
-    }
-
-    /// 当前选中的包是否**图像模型**。
-    ///
-    /// 为什么放在 MLXConfig 上：`serveArguments` 是配置结构体的方法，拿不到 AppDelegate
-    /// 的 `currentModelPackPath`，但它自己就能算出包路径（`resolvedModelPath`）。
-    /// 菜单门控与拼装必须用**同一份判定**，所以两边都读 `modelCaps(path).isImage`
-    /// （内部复用 `isImageModelPackage`，带路径缓存）—— 绝不在菜单侧另写一套。
-    ///
-    /// fail-open：模型为空（按需加载整库）或路径探不到时 isImage = false，
-    /// 按文本模型处理，保持 chat 现状零差异。
-    var resolvedIsImage: Bool {
-        let path = resolvedModelPath
-        return !path.isEmpty && modelCaps(path).isImage
-    }
-
-    var serveArguments: [String] {
-        var a: [String] = []
-        let path = resolvedModelPath
-        // 图像模型的启动参数按**分区**拼：下面每一个 chat 专属 flag 都先问 isImage。
-        // 这不是风格问题而是内存问题 —— 给一个 30GB 的图像扩散包配 16GB 前缀缓存
-        // + 32GB SSD 层 + 64K 上下文，是几十 GB 的纯浪费，甚至直接触发内存预检失败。
-        let isImage = resolvedIsImage
-        if path.isEmpty {
-            // 不带 --model：走 `serve` 的按需加载，请求里点名 org/repo 即可
-            a = ["serve"]
-        } else {
-            a = ["--model", path, "--serve"]
-        }
-        if !port.isEmpty, port != Engine.mlx.defaultPort, Service.flagAvailable("--port") {
-            a += ["--port", port]
-        }
-        if !host.isEmpty, Service.flagAvailable("--host") { a += ["--host", host] }
-        // ── 以下为**文本生成（chat/completion）专属**参数，图像模型一律不拼。
-        // 判据与菜单门控同源（ModelCapGate.chatOnly 读的就是同一个 isImage），
-        // 所以不存在"菜单置灰但命令行还在传"或反之的缝隙。
-        if !isImage, !ctxSize.isEmpty, Service.flagAvailable("--ctx-size") { a += ["--ctx-size", ctxSize] }
-        if !isImage, kvQuant != "off", Service.flagAvailable("--kv-quant") { a += ["--kv-quant", kvQuant] }
-        if !isImage, !prefixCacheDisk.isEmpty, Service.flagAvailable("--prefix-cache-disk") {
-            a += ["--prefix-cache-disk", prefixCacheDisk]
-        }
-        if !isImage, !prefixCacheMem.isEmpty, Service.flagAvailable("--prefix-cache-mem") {
-            a += ["--prefix-cache-mem", prefixCacheMem]
-        }
-        if !isImage, !prefixCacheEntries.isEmpty, Service.flagAvailable("--prefix-cache-entries") {
-            a += ["--prefix-cache-entries", prefixCacheEntries]
-        }
-        if !maxResidentModels.isEmpty, Service.flagAvailable("--max-resident-models") {
-            a += ["--max-resident-models", maxResidentModels]
-        }
-        if !maxResidentMem.isEmpty, Service.flagAvailable("--max-resident-mem") {
-            a += ["--max-resident-mem", maxResidentMem]
-        }
-        if !idleEvictSecs.isEmpty, Service.flagAvailable("--idle-evict-secs") {
-            a += ["--idle-evict-secs", idleEvictSecs]
-        }
-        // --drafter（投机解码助手）与 --no-vision（关掉视觉编码器）同样只对文本模型有意义：
-        // 图像包里的 Qwen3VL 恰恰是它的**文本编码器**，关掉直接让模型跑不起来。
-        if !isImage, !drafter.isEmpty, Service.flagAvailable("--drafter") { a += ["--drafter", drafter] }
-        if !isImage, noVision, Service.flagAvailable("--no-vision") { a += ["--no-vision"] }
-        // --metrics 强制打开，不出现在菜单里。
-        // 原因：菜单的运行信息栏（tok/s、TTFT、内存）全部依赖 metrics 端点，
-        // 让用户关掉它只会得到一排 0 —— 那就不是"可选项"，是必需品。
-        if Service.flagAvailable("--metrics") { a += ["--metrics"] }
-        // PLD 靠 prompt/已生成 token 的 n-gram 命中做投机，图像模型没有 token 序列可言
-        if !isImage, !enablePLD, Service.flagAvailable("--no-pld") { a += ["--no-pld"] }
-        // MTP 三态：
-        //   "on"   显式传 --mtp —— MoE 模型引擎**默认关** MTP，不显式传就永远开不上（旧版缺 --mtp 的根因）
-        //   "off"  显式传 --no-mtp
-        //   "auto" 不传，完全交给引擎默认（dense 默认开、MoE 默认关）
-        // 双重门控：引擎要认识该 flag，且模型包里**真有 MTP 头**，否则静默丢弃 ——
-        // 和菜单置灰同一语义，避免传了没用的 flag 或让不认识的 flag 把启动打挂。
-        if !isImage, mtpMode == "on", Service.flagAvailable("--mtp"), modelCaps(path).mtp { a += ["--mtp"] }
-        if !isImage, mtpMode == "off", Service.flagAvailable("--no-mtp") { a += ["--no-mtp"] }
-        // API Key：26.10.1 起优先 `--api-key-env` —— argv 是进程表全机可读的，
-        // 明文密钥不该出现在命令行；密钥改由 Service.start 注入环境变量（名字必须
-        // 与 kMlxApiKeyEnvVar 一致，两处引用同一个常量）。老引擎不认识 --api-key-env
-        // 时退回 `--api-key` 直传，行为与旧版完全一致。
-        if !apiKey.isEmpty {
-            if Service.flagAvailable("--api-key-env") { a += ["--api-key-env", kMlxApiKeyEnvVar] }
-            else if Service.flagAvailable("--api-key") { a += ["--api-key", apiKey] }
-        }
-        // ── mlx-serve 26.10.1 新增项。全部逐项 flagAvailable 过滤：
-        // 老引擎不认识时静默降级为不传，服务照常起（与 Splash 1.1.0 四项同一套纪律）。
-        // --ple-gpu 是 Qwen3.8-Flash-Next 专属（~30GB n-gram 表常驻 GPU），
-        // MTP 全家桶同理 —— 全部属于文本投机解码路径，图像模型一律不拼。
-        if !isImage, pleGpu, Service.flagAvailable("--ple-gpu") { a += ["--ple-gpu"] }
-        if !isImage, mtpGreedyTail, Service.flagAvailable("--mtp-greedy-tail") { a += ["--mtp-greedy-tail"] }
-        // 26.11.3：--mtp-depth 改名 --mtp-max-depth（旧拼写降为 deprecated 别名，传了会告警）。
-        // 老配置的 mtpDepth 已在解码层迁到 mtpMaxDepth；优先新拼写，
-        // 老引擎不认识新 flag 时回退旧拼写（行为一致）。两者只传其一，绝不双传。
-        // MTP 草稿深度同样只对文本生成有意义，图像模型不拼。
-        if !isImage, !mtpMaxDepth.isEmpty {
-            if Service.flagAvailable("--mtp-max-depth") { a += ["--mtp-max-depth", mtpMaxDepth] }
-            else if Service.flagAvailable("--mtp-depth") { a += ["--mtp-depth", mtpMaxDepth] }
-        } else if !isImage, !mtpDepth.isEmpty, Service.flagAvailable("--mtp-depth") {
-            a += ["--mtp-depth", mtpDepth]
-        }
-        if !isImage, !maxMtpCtx.isEmpty, Service.flagAvailable("--max-mtp-ctx") { a += ["--max-mtp-ctx", maxMtpCtx] }
-        // --no-decode-attn-quant / --int8-qk / --lm-head-mxfp8 都是**解码阶段**的权重量化，
-        // 图像 DiT 没有 decode 循环也没有 LM head。
-        if !isImage, noDecodeAttnQuant, Service.flagAvailable("--no-decode-attn-quant") { a += ["--no-decode-attn-quant"] }
-        // .gguf 只用于文本模型（llama.cpp / ds4 路由），图像包永远是 safetensors 布局
-        if !isImage, !ggufEngine.isEmpty, Service.flagAvailable("--engine") { a += ["--engine", ggufEngine] }
-        if !isImage, mlxGguf, Service.flagAvailable("--mlx-gguf") { a += ["--mlx-gguf"] }
-        if !lanShare.isEmpty, Service.flagAvailable("--lan-share") { a += ["--lan-share", lanShare] }
-        if lanDiscover, Service.flagAvailable("--lan-discover") { a += ["--lan-discover"] }
-        // --reasoning-budget 是每请求的 thinking token 上限：图像模型不产 token
-        if !isImage, !reasoningBudget.isEmpty, Service.flagAvailable("--reasoning-budget") { a += ["--reasoning-budget", reasoningBudget] }
-        if noPreventSleep, Service.flagAvailable("--no-prevent-sleep") { a += ["--no-prevent-sleep"] }
-        if skipMemPreflight, Service.flagAvailable("--skip-mem-preflight") { a += ["--skip-mem-preflight"] }
-        if !osReserveGib.isEmpty, Service.flagAvailable("--os-reserve-gib") { a += ["--os-reserve-gib", osReserveGib] }
-        if !isImage, dspark, Service.flagAvailable("--dspark") { a += ["--dspark"] }
-        // ── mlx-serve 26.11.x 新增。同样逐项 flagAvailable 过滤，老引擎静默降级。
-        // 外露项：--no-plugins（插件排障）；其余为隐藏项，手改 config.json 仍生效。
-        if noPlugins, Service.flagAvailable("--no-plugins") { a += ["--no-plugins"] }
-        if !shutdownPersistSecs.isEmpty, Service.flagAvailable("--shutdown-persist-secs") {
-            a += ["--shutdown-persist-secs", shutdownPersistSecs]
-        }
-        if !isImage, ane, Service.flagAvailable("--ane") { a += ["--ane"] }
-        // --ane-slots 依赖 --ane：没开 ANE 时不传，避免无效/报错组合。
-        // （--ane 是把 dense qwen3_5/Qwen3 **文本**包整个搬上 ANE，与下面的
-        //   --ane-image 是两种机制，互不相干。）
-        if !isImage, ane, !aneSlots.isEmpty, Service.flagAvailable("--ane-slots") { a += ["--ane-slots", aneSlots] }
-        if !isImage, int8Qk, Service.flagAvailable("--int8-qk") { a += ["--int8-qk"] }
-        // ── 图像（媒体 DiT）专属参数：只在当前包确实是图像模型时才拼，
-        // chat 模型下即使手改了 config.json 也不传（与菜单的 .imageOnly 门同源）。
-        // --w8a8 三态："on"/"off" 分别对应正/负向拼写，留空不传（用引擎默认 ——
-        // M5 级 GPU + 64GiB RAM 上引擎已默认开，本机就属于这一档）。
-        if isImage, w8a8 == "on", Service.flagAvailable("--w8a8") { a += ["--w8a8"] }
-        if isImage, w8a8 == "off", Service.flagAvailable("--no-w8a8") { a += ["--no-w8a8"] }
-        // --ane-image：把图像 DiT 每个 block 的 MLP 拿一份到 ANE 与 GPU 并行（有损）。
-        if isImage, aneImage, Service.flagAvailable("--ane-image") { a += ["--ane-image"] }
-        // --ane-split：强制媒体 offload 的 ANE 份额（0..1），不按模型校准。
-        if isImage, !aneSplit.isEmpty, Service.flagAvailable("--ane-split") { a += ["--ane-split", aneSplit] }
-        // --max-concurrent：请求队列规模（引擎默认 1）
-        if isImage, !maxConcurrent.isEmpty, Service.flagAvailable("--max-concurrent") {
-            a += ["--max-concurrent", maxConcurrent]
-        }
-        if !isImage, lmHeadMxfp8 == "on", Service.flagAvailable("--lm-head-mxfp8") { a += ["--lm-head-mxfp8"] }
-        if !isImage, lmHeadMxfp8 == "off", Service.flagAvailable("--no-lm-head-mxfp8") { a += ["--no-lm-head-mxfp8"] }
-        if !isImage, !mtpMinDepth.isEmpty, Service.flagAvailable("--mtp-min-depth") { a += ["--mtp-min-depth", mtpMinDepth] }
-        if !isImage, noPrefixCacheRam, Service.flagAvailable("--no-prefix-cache-ram") { a += ["--no-prefix-cache-ram"] }
-        if warmupFull, Service.flagAvailable("--warmup-full") { a += ["--warmup-full"] }
-        if !isImage, !llamaMtpDrafts.isEmpty, Service.flagAvailable("--llama-mtp-drafts") { a += ["--llama-mtp-drafts", llamaMtpDrafts] }
-        if !isImage, !llamaUbatch.isEmpty, Service.flagAvailable("--llama-ubatch") { a += ["--llama-ubatch", llamaUbatch] }
-        // 消融二项必须成对（引擎要求同时给，key 文件需 0600、≥32 字节），缺一只好不传
-        if !ablationProfiles.isEmpty, !ablationKeyFile.isEmpty,
-           Service.flagAvailable("--ablation-profiles"), Service.flagAvailable("--ablation-key-file") {
-            a += ["--ablation-profiles", ablationProfiles, "--ablation-key-file", ablationKeyFile]
-        }
-        if !wiredMarginGib.isEmpty, Service.flagAvailable("--wired-margin-gib") { a += ["--wired-margin-gib", wiredMarginGib] }
-        // --dist 五件套：依赖项只在 --dist 已给时才拼，避免无效组合
-        if !dist.isEmpty, Service.flagAvailable("--dist") {
-            a += ["--dist", dist]
-            if !distModel.isEmpty, Service.flagAvailable("--dist-model") { a += ["--dist-model", distModel] }
-            if !distCoordinator.isEmpty, Service.flagAvailable("--dist-coordinator") { a += ["--dist-coordinator", distCoordinator] }
-            if !distDevice.isEmpty, Service.flagAvailable("--dist-device") { a += ["--dist-device", distDevice] }
-            if !distSplit.isEmpty, Service.flagAvailable("--dist-split") { a += ["--dist-split", distSplit] }
-        }
-        return a
-    }
-}
-
-/// mfluxible（图像生成引擎）的专属设置。仿 MLXConfig 模式：每引擎一套、切引擎各自带出。
+/// mfluxible（图像生成引擎）的专属设置：每引擎一套、切引擎各自带出。
 ///
 /// 与 LLM 引擎的根本差异：**配置全走环境变量，没有 serve flag**。
 /// LoRA 是启动时 bake 进模型的，换模型/LoRA/量化 = 重启进程（每个组合独立量化缓存），
@@ -2954,7 +2066,7 @@ struct MfluxibleConfig: Codable {
 
     init() {}
 
-    /// 同 Config / MLXConfig：任一字段缺失都退回默认，不整体丢弃
+    /// 同 Config：任一字段缺失都退回默认，不整体丢弃
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         model      = (try? c.decode(String.self, forKey: .model)) ?? model
@@ -2963,7 +2075,7 @@ struct MfluxibleConfig: Codable {
         loraScales = (try? c.decode(String.self, forKey: .loraScales)) ?? loraScales
         port       = (try? c.decode(String.self, forKey: .port)) ?? port
         // 空串等于引擎默认 0.0.0.0 的风险不存在（mfluxible 默认就是 127.0.0.1），
-        // 但为与 mlx 侧同一纪律，空串仍迁移成只绑本机
+        // 与下方 host 同一纪律：空串仍迁移成只绑本机
         let rawHost = (try? c.decode(String.self, forKey: .host)) ?? host
         host = rawHost.isEmpty ? "127.0.0.1" : rawHost
         outputDir  = (try? c.decode(String.self, forKey: .outputDir)) ?? outputDir
@@ -3255,7 +2367,7 @@ struct SdCppConfig: Codable {
 
     init() {}
 
-    /// 同 Config / MLXConfig / MfluxibleConfig：任一字段缺失都退回默认，不整体丢弃。
+    /// 同 Config / MfluxibleConfig：任一字段缺失都退回默认，不整体丢弃。
     /// 这条纪律对 sdcpp 尤其要紧 —— 它的字段全是新增的，老 config.json 里一个都没有，
     /// 只要有一处 `try` 而不是 `try?`，整个 sdcpp 段就会解码失败、连带丢掉用户手填的路径。
     init(from decoder: Decoder) throws {
@@ -3266,7 +2378,7 @@ struct SdCppConfig: Codable {
         loraDir        = (try? c.decode(String.self, forKey: .loraDir)) ?? loraDir
         port           = (try? c.decode(String.self, forKey: .port)) ?? port
         // 空串等于「绑 0.0.0.0」的风险不存在（引擎默认就是 127.0.0.1），
-        // 但为与 mlx / mfluxible 同一纪律，空串仍迁移成只绑本机
+        // 与 mfluxible 同一纪律：空串仍迁移成只绑本机
         let rawHost = (try? c.decode(String.self, forKey: .host)) ?? host
         host = rawHost.isEmpty ? "127.0.0.1" : rawHost
         outputDir      = (try? c.decode(String.self, forKey: .outputDir)) ?? outputDir
@@ -3392,220 +2504,6 @@ struct SdCppConfig: Codable {
     var fullServeArguments: [String] { serveArguments + samplingArguments }
 }
 
-/// vMLX（Python/MLX server，PyPI 包 vmlx）的专属设置。engine == .vmlx 时生效。
-///
-/// 与 splash/mlx 的关键差异：
-/// - 无 --version，版本号从 uv tool 的 dist-info 目录名解析（见 Service.vmlxInstalledVersion）
-/// - serve 传 HF id 会先连 Hub 校验 bundle（网络不通即 BundleIntegrityError 退出），
-///   所以 serveArguments 里把 org/repo 解析成本地快照路径再传（resolvedModelArg）
-/// - 首次 serve 会在快照目录内做一次性 BUNDLE-ALIGNMENT 对齐修复（重写 ~20GB，几分钟），
-///   原始实体文件不动 —— 因此绝不能把用户实体目录直传，只传 HF 快照路径
-struct VmlxConfig: Codable {
-    /// 服务的模型。**存 HF id 形式**（菜单显示/用户选择都是 org/repo），
-    /// 拼命令行时由 resolvedModelArg 解析成本地快照路径。
-    /// 默认包是 dealignai 为 vMLX 定制的 JANG 4-bit MoE VLM bundle（~21.5GB，
-    /// 原生 MTP + vision/video + 262K context，编码/agent 基准优于同规模 Qwen3.6-35B）。
-    /// 注意：该包 README 的请求示例里的仓库名是错的，以下面这个真实名为准。
-    var model: String = "dealignai/Ornith-1.5-35B-A3B-UNCENSORED-JANG_4M"
-    var port: String = "18000"
-    var host: String = "127.0.0.1"
-    var apiKey: String = ""
-    /// --max-num-seqs：并发请求数。留空 = 引擎默认
-    var maxNumSeqs: String = ""
-    /// --continuous-batching：vMLX 的核心优势（实测同规模包 118.6 tok/s）。默认开
-    var continuousBatching: Bool = true
-    /// --enable-prefix-cache：提示前缀的 KV 复用。**引擎默认就是开的**
-    /// （help 原文 "default: enabled"），所以这里默认 true，且关闭时必须显式下发
-    /// `--disable-prefix-cache` —— 早期实现只在 true 时加 `--enable-prefix-cache`、
-    /// false 时什么都不加，结果两个档位都是「开」，菜单形同虚设（health 实测
-    /// `native_cache.prefix: true` 而配置里是 false）。
-    var enablePrefixCache: Bool = true
-    /// --speculative-model：外部草稿模型路径。留空 = 不传
-    /// （本默认包自带原生 MTP 头，不需要外部草稿模型）
-    /// **已摘出菜单**：与包内置 MTP 抢通道，字段保留（手改 config.json 仍生效）。
-    var speculativeModel: String = ""
-    /// --num-draft-tokens。留空 = 引擎默认
-    var numDraftTokens: String = ""
-    /// --disable-native-mtp：关掉原生 MTP。
-    ///
-    /// 🔴 **默认 true 是刻意的，不要改回 false**。真机实测本默认包在 vmlx 1.6.87 下：
-    ///   - 默认（MTP on + 自动识别 MLLM）→ `ValueError: Received 2304 parameters not in model`，exit=3
-    ///   - 只加 --text-only（MTP 仍 on）  → `ValueError: Received 1536 parameters not in model`，exit=3
-    ///   - 只加本项（MTP off，MLLM 保留） → ✅ 12s 就绪，**视觉可用**
-    ///   - 本项 + --text-only            → ✅ 就绪，纯文本
-    /// 根因在 vmlx 内部 `patches/mlx_vlm_mtp/qwen35_vl.py` 的 drop_mtp_weights 判定：
-    /// MTP 一开就不丢 MTP 权重，但模型没建出 mtp head，strict load_weights 直接抛。
-    /// 包自身也声明 `jang_config.mtp.runtime_available = false`，即这个 MTP 头在
-    /// vmlx 侧本来就不可用 —— 代价是拿不到厂商标称的 1.239x（31.15→38.58 tok/s）。
-    var disableNativeMtp: Bool = true
-    /// --text-only：强制按纯文本加载，绕开 MLLM 路径。
-    ///
-    /// **默认 false（保留视觉）**。早期曾误判为「必须与 disableNativeMtp 成对」，
-    /// 实测推翻：单独的 `--text-only` 才是崩的那个组合（MTP 仍开时 1536 params），
-    /// 而只关 MTP 就能同时拿到「能启动 + 视觉可用」。
-    /// 打开本项换来的是省掉视觉塔（实测 media prefill 峰值约 3.5 GB），
-    /// 代价是**彻底失去图片/视频输入能力** —— 除非明确只做纯文本，否则别开。
-    var textOnly: Bool = false
-    /// --no-bundled-dflash2：忽略 bundle 内自带的 DFlash2 草稿头（<bundle>/dflash2）。
-    ///
-    /// 🔴 默认 true。理由不是「草稿头不准」，而是 vmlx 的结构性代价 ——
-    /// 启动日志原文："NOTE: DFlash2 drafter requested — using the non-batched
-    /// engine it runs on (continuous batching off for this launch)"。
-    /// 即草稿头一开，引擎从 BatchedEngine 降级为 SimpleEngine，随后：
-    ///   · --use-paged-cache / --enable-prefix-cache / --kv-cache-quantization /
-    ///     --ssm-state-cache-size 全部不实例化（/health.instantiated 全 false、
-    ///     kv_cache_quantization 报 None）
-    ///   · 50,029 token 提示实测 prefill(ttft) 162.3s vs 关闭后 42.0s（3.87×）
-    ///   · 短提示 28 token：关闭 91.7 vs 开启 105.0（开启 +14.5%）
-    /// 真实 agent 负载是长上下文，因此默认关；短任务可在菜单里开回来。
-    var noBundledDflash2: Bool = true
-    /// --tool-call-parser（auto/qwen3/inkling/...）。留空 = 引擎 auto
-    var toolCallParser: String = ""
-    /// --reasoning-parser（auto/qwen3/...）。留空 = 引擎 auto
-    var reasoningParser: String = ""
-    /// --default-enable-thinking（"true"/"false"）。留空 = 引擎/模型默认。
-    /// **已摘出菜单**：包内 jang_config.json 已定死 reasoning.default="on"，
-    /// 菜单再暴露就是第二个真值来源。字段保留，手改 config.json 仍生效。
-    var defaultEnableThinking: String = ""
-    /// --default-temperature。留空 = 不传，用包内 jang_config.json 的预设
-    /// （coding 0.6 / general 1.0）
-    /// **已摘出菜单**，理由同上（jang_config.json 已定死，双重真值来源）。
-    var defaultTemperature: String = ""
-    /// --log-level（DEBUG/INFO/WARNING/ERROR）。留空 = 引擎默认
-    var logLevel: String = ""
-    /// --default-top-p / --default-top-k：**隐藏项**，不进菜单，手改 config.json 生效
-    /// （与 Splash 隐藏项同一纪律：隐藏 ≠ 删字段，init(from:) 逐字段回退必须保住）
-    var defaultTopP: String = ""
-    var defaultTopK: String = ""
-
-    // ==== 以下 7 项为「实测最优默认值」，全部来自真机冒烟而非文档照抄 ====
-
-    /// --cache-memory-mb：KV 缓存预算（MB）。**最大杠杆**——引擎默认只按 15% 给，
-    /// 实测 16384 时显存约 19.6 GB（metal 20.56 GB），400tok 生成 102.2 tok/s。
-    var cacheMemoryMb: String = "16384"
-    /// --ssm-state-cache-size：hybrid 模型（30 层 GatedDeltaNet）的 SSM companion
-    /// 缓存条目数。默认 0 = 纯 SSD 模式，prefix cache 命中会白费（KV 命中但 SSM
-    /// 状态缺失，必须全量 re-prefill）。实测 8 条仅约 0.27 GB，`ssm_companion_l2:true`。
-    var ssmStateCacheSize: String = "8"
-    /// --kv-cache-quantization：KV 量化档位（none/q4/q8）。实测 q8 下
-    /// `{enabled:true, mode:"live", bits:8, group_size:64}`，约省一半 KV 内存且无减速。
-    var kvCacheQuantization: String = "q8"
-    /// --use-paged-cache：把分页（block）KV 条目留在 Apple 统一内存里。
-    /// 默认 true —— 本机 128 GB、模型仅 ~20 GB，实测开着 idle 只多 0.4 GB
-    /// （19.6 → 20.0 GB），换来 prefix 复用不必从 SSD 回读。
-    /// 关掉则进入 `block_disk_only` 模式（`ram_mirror_policy: disk_only`），
-    /// KV 载荷按需从 SSD 临时恢复，省内存但多一次磁盘往返。
-    var usePagedCache: Bool = true
-    /// --block-disk-cache-max-gb：块级磁盘缓存上限（GB）
-    var blockDiskCacheMaxGb: String = "64"
-    /// --max-tokens：单次回复上限。留空 = 引擎默认（4096 base / 16384 reasoning）
-    var maxTokens: String = ""
-    /// --max-prompt-tokens：上下文上限。262144 = 包内 context_length.native，实测生效
-    var maxPromptTokens: String = "262144"
-    /// --no-jit：JANG affine 包在未传 --enable-jit 时会**自行开启** JIT，
-    /// 这是唯一的逃生门（JIT 编译在部分 macOS 版本上会崩）
-    var noJit: Bool = false
-
-    init() {}
-
-    /// 逐字段回退：任一字段缺失（老配置）都退回默认值，不整体丢弃配置
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        model                 = (try? c.decode(String.self, forKey: .model))                 ?? model
-        port                  = (try? c.decode(String.self, forKey: .port))                  ?? port
-        host                  = (try? c.decode(String.self, forKey: .host))                  ?? host
-        apiKey                = (try? c.decode(String.self, forKey: .apiKey))                ?? apiKey
-        maxNumSeqs            = (try? c.decode(String.self, forKey: .maxNumSeqs))            ?? maxNumSeqs
-        continuousBatching    = (try? c.decode(Bool.self,   forKey: .continuousBatching))    ?? continuousBatching
-        enablePrefixCache     = (try? c.decode(Bool.self,   forKey: .enablePrefixCache))     ?? enablePrefixCache
-        noBundledDflash2      = (try? c.decode(Bool.self,   forKey: .noBundledDflash2))      ?? noBundledDflash2
-        speculativeModel      = (try? c.decode(String.self, forKey: .speculativeModel))      ?? speculativeModel
-        numDraftTokens        = (try? c.decode(String.self, forKey: .numDraftTokens))        ?? numDraftTokens
-        disableNativeMtp      = (try? c.decode(Bool.self,   forKey: .disableNativeMtp))      ?? disableNativeMtp
-        textOnly              = (try? c.decode(Bool.self,   forKey: .textOnly))              ?? textOnly
-        toolCallParser        = (try? c.decode(String.self, forKey: .toolCallParser))        ?? toolCallParser
-        reasoningParser       = (try? c.decode(String.self, forKey: .reasoningParser))       ?? reasoningParser
-        defaultEnableThinking = (try? c.decode(String.self, forKey: .defaultEnableThinking)) ?? defaultEnableThinking
-        defaultTemperature    = (try? c.decode(String.self, forKey: .defaultTemperature))    ?? defaultTemperature
-        logLevel              = (try? c.decode(String.self, forKey: .logLevel))              ?? logLevel
-        defaultTopP           = (try? c.decode(String.self, forKey: .defaultTopP))           ?? defaultTopP
-        defaultTopK           = (try? c.decode(String.self, forKey: .defaultTopK))           ?? defaultTopK
-        cacheMemoryMb         = (try? c.decode(String.self, forKey: .cacheMemoryMb))         ?? cacheMemoryMb
-        ssmStateCacheSize     = (try? c.decode(String.self, forKey: .ssmStateCacheSize))     ?? ssmStateCacheSize
-        kvCacheQuantization   = (try? c.decode(String.self, forKey: .kvCacheQuantization))   ?? kvCacheQuantization
-        usePagedCache         = (try? c.decode(Bool.self,   forKey: .usePagedCache))         ?? usePagedCache
-        blockDiskCacheMaxGb   = (try? c.decode(String.self, forKey: .blockDiskCacheMaxGb))   ?? blockDiskCacheMaxGb
-        maxTokens             = (try? c.decode(String.self, forKey: .maxTokens))             ?? maxTokens
-        maxPromptTokens       = (try? c.decode(String.self, forKey: .maxPromptTokens))       ?? maxPromptTokens
-        noJit                 = (try? c.decode(Bool.self,   forKey: .noJit))                 ?? noJit
-    }
-
-    /// 把 org/repo 解析成 HF 缓存快照的本地路径。
-    /// - 绝对路径：原样返回（用户显式指定本地 bundle）
-    /// - org/repo：读 `models--<org>--<repo>/refs/main` 取 commit（**必须 trim**），
-    ///   拼 `snapshots/<commit>`；目录存在才返回该路径
-    /// - 解析不到（未下载/下载中/无 refs）：原样返回 id，让引擎自己去 Hub 拿
-    ///   —— fail-open，与 flagAvailable 的纪律一致，绝不因为解析失败就丢掉用户配置
-    ///
-    /// 为什么必须解析：vmlx serve 传 HF id 时会先连 HuggingFace 校验 bundle
-    /// （实测 502 即 BundleIntegrityError 退出），传本地快照路径则完全离线加载。
-    private func resolvedModelArg() -> String {
-        if model.isEmpty || model.hasPrefix("/") { return model }
-        let repo = hfHubDir.appendingPathComponent(
-            "models--" + model.replacingOccurrences(of: "/", with: "--"))
-        let refsMain = repo.appendingPathComponent("refs/main").path
-        guard let commit = (try? String(contentsOfFile: refsMain))?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              !commit.isEmpty else { return model }
-        let snap = repo.appendingPathComponent("snapshots").appendingPathComponent(commit)
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: snap.path, isDirectory: &isDir),
-              isDir.boolValue else { return model }
-        return snap.path
-    }
-
-    var serveArguments: [String] {
-        var a = ["serve", resolvedModelArg()]
-        if !host.isEmpty                  { a += ["--host", host] }
-        if !port.isEmpty                  { a += ["--port", port] }
-        if !apiKey.isEmpty                { a += ["--api-key", apiKey] }
-        if !maxNumSeqs.isEmpty            { a += ["--max-num-seqs", maxNumSeqs] }
-        if continuousBatching             { a += ["--continuous-batching"] }
-        // 引擎默认已开，所以「关」必须显式下发 --disable-prefix-cache，
-        // 否则 false 档位不传任何 flag，实际仍是开着的（早期 bug）
-        a += [enablePrefixCache ? "--enable-prefix-cache" : "--disable-prefix-cache"]
-        if !speculativeModel.isEmpty      { a += ["--speculative-model", speculativeModel] }
-        if !numDraftTokens.isEmpty        { a += ["--num-draft-tokens", numDraftTokens] }
-        // --disable-native-mtp 是本包的生死项（MTP on 时加载即崩，见字段注释）。
-        // --text-only 是可选的内存开关，会把视觉一起关掉，默认不下发。
-        if disableNativeMtp               { a += ["--disable-native-mtp"] }
-        if textOnly                       { a += ["--text-only"] }
-        // 关掉 bundle 内置 DFlash2 草稿头。默认下发：草稿头会把引擎从
-        // BatchedEngine 降级成 SimpleEngine，paged/prefix/kv-q8/ssm 四个 cache 全变空转
-        // （见 VmlxConfig.noBundledDflash2 的实测数据）。false 时不下发任何 flag
-        // —— 引擎侧本来就是「不传即启用草稿头」，没有对应的正向开关。
-        if noBundledDflash2               { a += ["--no-bundled-dflash2"] }
-        // 实测最优默认值（内存/缓存/上下文）
-        if !cacheMemoryMb.isEmpty         { a += ["--cache-memory-mb", cacheMemoryMb] }
-        if !ssmStateCacheSize.isEmpty     { a += ["--ssm-state-cache-size", ssmStateCacheSize] }
-        if !kvCacheQuantization.isEmpty   { a += ["--kv-cache-quantization", kvCacheQuantization] }
-        // 显式两态下发，不依赖引擎默认值（默认是关，但别把语义押在默认上）
-        a += [usePagedCache ? "--use-paged-cache" : "--no-paged-cache"]
-        if !blockDiskCacheMaxGb.isEmpty   { a += ["--block-disk-cache-max-gb", blockDiskCacheMaxGb] }
-        if !maxTokens.isEmpty             { a += ["--max-tokens", maxTokens] }
-        if !maxPromptTokens.isEmpty       { a += ["--max-prompt-tokens", maxPromptTokens] }
-        if noJit                          { a += ["--no-jit"] }
-        if !toolCallParser.isEmpty        { a += ["--tool-call-parser", toolCallParser] }
-        if !reasoningParser.isEmpty       { a += ["--reasoning-parser", reasoningParser] }
-        if !defaultEnableThinking.isEmpty { a += ["--default-enable-thinking", defaultEnableThinking] }
-        if !defaultTemperature.isEmpty    { a += ["--default-temperature", defaultTemperature] }
-        if !defaultTopP.isEmpty           { a += ["--default-top-p", defaultTopP] }
-        if !defaultTopK.isEmpty           { a += ["--default-top-k", defaultTopK] }
-        if !logLevel.isEmpty              { a += ["--log-level", logLevel] }
-        return a
-    }
-}
-
 /// 单个模型的「启动参数档」（profile）。
 ///
 /// **为什么需要它**：`splash serve --help` 原文 —— `--model` 与 `--model-dir` 同用时，
@@ -3640,7 +2538,7 @@ struct ModelProfile: Codable {
     init() {}
 
     /// 逐字段容错解码：任一键缺失/非法只退回该字段默认值，**绝不丢弃整个 profile**。
-    /// 与 `Config` / `MLXConfig` 同一纪律 —— 手改 config.json 时写错一个键，
+    /// 与 `Config` 同一纪律 —— 手改 config.json 时写错一个键，
     /// 不该把整份参数档变成空档（那会让下一次切换清掉用户存好的路径）。
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -3660,7 +2558,7 @@ final class Config: Codable {
     /// 当前激活的页签（Chat / Image）。双引擎并行的开关就在这里 ——
     /// 两个页签的引擎**可以同时运行**，它只决定菜单栏和全局探测上下文对准哪一侧。
     var activeTab: Tab = .chat
-    /// Chat 页签的引擎（`.splash` 或 `.mlx`）。Image 页签由 `imageEngine` 决定。
+    /// Chat 页签的引擎（恒为 `.splash`）。Image 页签由 `imageEngine` 决定。
     var chatEngine: Engine = .splash
     /// Image 页签的引擎：`.mfluxible` 或 `.sdcpp`，两者**互斥**（同时跑会叠两份
     /// 16GB 级权重，再加上 Chat 侧就是三份大模型，128GB 也扛不住）。
@@ -3672,14 +2570,10 @@ final class Config: Codable {
     /// `chatEngine` + `activeTab`，镜像由 `syncLegacyEngine` 在 `applyTab` 与 `save`
     /// 两处 choke point 同步写入，任何地方都不该再直接赋它。
     var engine: Engine = .splash
-    /// mlx-serve 的专属设置（engine == .mlx 时生效）
-    var mlx = MLXConfig()
     /// mfluxible（图像引擎）的专属设置（engine == .mfluxible 时生效）
     var mfluxible = MfluxibleConfig()
     /// sd.cpp（图像引擎，与 mfluxible 二选一）的专属设置（imageEngine == .sdcpp 时生效）
     var sdcpp = SdCppConfig()
-    /// vMLX 的专属设置（engine == .vmlx 时生效）
-    var vmlx = VmlxConfig()
     /// Splash 默认模型。**1.3.1 起 incoai/*-Splash 包彻底不加载**（官方 Breaking change），
     /// 改用官方指定的等权重 MLX 替代仓库；老配置里的旧包名在 init(from:) 做迁移映射。
     var model: String = "mlx-community/Qwen3.8-27B-4bit"
@@ -3770,7 +2664,7 @@ final class Config: Codable {
     /// 8 lane 吞吐更高但 verify block 翻倍、挤占上下文，14 寸散热下不宜默认拉满。
     var maxConcurrentRequests: String = "4"
     /// --thinking-token-budget（1.3.2）：未自带预算的思考请求的 thinking token 上限。
-    /// 留空 = 不限（引擎默认）；与 mlx 侧 --reasoning-budget 菜单对称。
+    /// 留空 = 不限（引擎默认）。
     var thinkingTokenBudget: String = ""
     /// --recalibrate-ane（1.3.0，隐藏）：本次启动重新校准 ANE 分摊（而非用本机缓存的校准）。
     /// 与 --disable-ane 互斥（check_serve_arguments），拼装侧已做二选一守卫。
@@ -3873,17 +2767,15 @@ final class Config: Codable {
             chatEngine = e
         } else {
             // 老配置只有单一的 engine：
-            //   .splash / .mlx  → 它本来就是 Chat 侧的引擎，原样搬过去，停在 Chat
-            //   .mfluxible      → 用户此前把唯一引擎设成了生图，说明他要用图像；
-            //                      Chat 侧给 mlx 兜底（.mfluxible 不是合法的 chatEngine），
-            //                      并把激活页签停在 Image，升级后看到的仍是生图那一侧
+            //   .splash      → 它本来就是 Chat 侧的引擎，原样搬过去，停在 Chat
+            //   .mfluxible   → 用户此前把唯一引擎设成了生图，说明他要用图像；
+            //                  Chat 侧给 splash 兜底（.mfluxible 不是合法的 chatEngine），
+            //                  并把激活页签停在 Image，升级后看到的仍是生图那一侧
             switch engine {
             case .splash:    chatEngine = .splash; activeTab = .chat
-            case .mlx:       chatEngine = .mlx;    activeTab = .chat
-            case .mfluxible: chatEngine = .mlx;    activeTab = .image
-            case .vmlx:      chatEngine = .vmlx;   activeTab = .chat
+            case .mfluxible: chatEngine = .splash; activeTab = .image
             // 老配置里若出现 sdcpp（只可能是手改的），说明用户要生图
-            case .sdcpp:     chatEngine = .mlx;    activeTab = .image
+            case .sdcpp:     chatEngine = .splash; activeTab = .image
             }
         }
         if let t: Tab = try? c.decodeIfPresent(Tab.self, forKey: .activeTab) {
@@ -3899,11 +2791,8 @@ final class Config: Codable {
         }
         // 迁移后 `engine` 必须与真值一致，否则 serveArguments 会拼错引擎的参数
         syncLegacyEngine(activeTab == .image ? imageEngine : chatEngine)
-        mlx               = (try? c.decode(MLXConfig.self, forKey: .mlx)) ?? mlx
         // 老配置没有 mfluxible 键：退回默认值，不影响其他字段（逐字段回退纪律）
         mfluxible         = (try? c.decode(MfluxibleConfig.self, forKey: .mfluxible)) ?? mfluxible
-        // 老配置没有 vmlx 键：退回默认值，不影响其他字段（逐字段回退纪律）
-        vmlx              = (try? c.decode(VmlxConfig.self, forKey: .vmlx)) ?? vmlx
         // 老配置没有 sdcpp 键：退回默认值（默认路径指向本机 Kasugai 全家桶）
         sdcpp             = (try? c.decode(SdCppConfig.self, forKey: .sdcpp)) ?? sdcpp
         model             = (try? c.decode(String.self, forKey: .model)) ?? model
@@ -4094,9 +2983,7 @@ final class Config: Codable {
     var serveArguments: [String] {
         switch engine {
         case .splash:    return splashServeArguments
-        case .mlx:       return mlx.serveArguments
         case .mfluxible: return mfluxible.serveArguments
-        case .vmlx:      return vmlx.serveArguments
         // sd.cpp 的加载参数与采样默认值都要下发（后者钉住默认行为，前端不传也有确定结果）
         case .sdcpp:     return sdcpp.fullServeArguments
         }
@@ -4301,19 +3188,12 @@ struct Status {
     var residentGB = 0.0
     var deviceName = ""
 
-    // ── mlx-serve 侧多出来的指标（Splash 没有对应项，那边保持默认 0）
-    /// /metrics.json 是否拿到了数据。
-    /// **服务活着 ≠ 有指标**：mlx-serve 的 metrics 要代理到 model worker，
-    /// 模型没加载完时它返回的是纯文本错误，这时菜单必须说"加载中"而不是显示 0。
+    /// /status 的 metrics 块是否拿到了数据。
+    /// **服务活着 ≠ 有指标**：模型没加载完时 metrics 块缺失，
+    /// 这时菜单必须说"加载中"而不是显示 0。
     var metricsAvailable = false
-    var gpuPct = 0.0
+    /// 正在解码/预填充/排队的请求数（取调度器与前端两者的较大值）。
     var reqRunning = 0
-    var reqWaiting = 0
-    /// tps 是「上次实测值」而不是本窗口实测时的年龄（秒）。-1 = 本窗口刚测到，是新鲜的。
-    /// mlx-serve 的计数器是累计量，5 秒窗口只能"撞上"生成过程 ——
-    /// 实测 900 token 的生成只占 1 个窗口，11 个窗口里 10 个算出来是 0。
-    /// 所以必须沿用上次实测值并标明年龄，否则菜单几乎永远显示 0。
-    var tpsStaleSeconds: Double = -1
 
     // ── mfluxible（图像引擎）侧：/health 的模型就绪状态与展示信息。
     // 图像生成没有 tok/s 语义，速率行改报模型名/量化/内存（见 speedLineText）。
@@ -4455,11 +3335,11 @@ enum Service {
     /// pidfile 的完整内容：`pid` + 写入时所属的 `engine`。
     ///
     /// **为什么要记引擎**：pidfile 按**页签**命名（`splash-mlx-chat.pid`），而 Chat 页签的
-    /// 引擎是可换的（splash / mlx / vmlx）。用户在 splash@8000 运行时把 Chat 引擎切成 vmlx，
-    /// pidfile 里仍留着 splash 的 pid —— 此时点 Stop，`stop()` 会照着这个 pid 直接
-    /// `kill(-pid)`，**杀掉正在用的 splash 服务**（实测确认的误杀路径）。
+    /// 引擎是可换的。用户在 splash@8000 运行时把 Chat 引擎换成别的，pidfile 里仍留着
+    /// splash 的 pid —— 此时点 Stop，`stop()` 会照着这个 pid 直接 `kill(-pid)`，
+    /// **杀掉正在用的 splash 服务**（实测确认的误杀路径）。
     ///
-    /// 为什么不用"查进程真实可执行路径"来判定：实测 mfluxible 与 vmlx 进程经 venv
+    /// 为什么不用"查进程真实可执行路径"来判定：实测 mfluxible 进程经 venv
     /// 包装后 `proc_pidpath` 返回的是**同一个** uv cpython（`…/cpython-3.12…/python3.12`），
     /// 路径里不含引擎名，无法区分。记在 pidfile 里是唯一可靠的来源。
     ///
@@ -4470,7 +3350,7 @@ enum Service {
         guard let raw = try? String(contentsOf: s.pidURL, encoding: .utf8) else { return nil }
         let text = raw.trimmingCharacters(in: .newlines)
         guard !text.isEmpty else { return nil }
-        // 新格式 `12345<TAB>vmlx` / 老格式 `12345`
+        // 新格式 `12345<TAB>splash` / 老格式 `12345`
         let parts = text.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
         guard let p = pid_t(parts[0].trimmingCharacters(in: .whitespaces)) else { return nil }
         let eng = parts.count > 1 ? Engine(rawValue: String(parts[1])) : nil
@@ -4482,10 +3362,9 @@ enum Service {
     /// 三种情况：
     /// 1. 记了引擎且与本 slot 一致 → 信任
     /// 2. 记了引擎但不一致 → **拒绝**（这是误杀路径本身）
-    /// 3. 老格式（没记引擎）→ 只能靠进程真实路径兜底。老格式只可能来自 vmlx 之前的版本
-    ///    （那时 Chat 引擎只有 splash / mlx），这两者的可执行路径都带自己的名字
-    ///    （`/Cellar/splash/…`、`…/mlx-serve`），能可靠区分；vmlx / mfluxible 经 venv
-    ///    包装后 proc_pidpath 都是同一个 uv cpython，所以**新格式必须记引擎**、不能靠路径。
+    /// 3. 老格式（没记引擎）→ 只能靠进程真实路径兜底。splash 的可执行路径带自己的名字
+    ///    （`/Cellar/splash/…`），能可靠区分；mfluxible 经 venv 包装后 proc_pidpath
+    ///    是同一个 uv cpython，所以**新格式必须记引擎**、不能靠路径。
     static func pidBelongsToSlot(_ s: EngineSlot) -> Bool {
         guard let e = recordedEntry(s) else { return false }
         if let recorded = e.engine {
@@ -4496,7 +3375,7 @@ enum Service {
         let name = (s.bin as NSString).lastPathComponent
         guard !name.isEmpty else { return true }
         return path.contains("/\(name)/") || (path as NSString).lastPathComponent == name
-            || path.contains("/\(name)-")   // 兼容 mlx-serve 这类带后缀的包装名
+            || path.contains("/\(name)-")   // 兼容带后缀的包装名
     }
 
     static var recordedPID: pid_t? { recordedPID(activeSlot) }
@@ -4725,7 +3604,7 @@ enum Service {
     static func runningVersion(_ s: EngineSlot) -> String? {
         invalidateCachesIfEngineChanged(s.engine)
         // 归属校验：pidfile 里若是另一个引擎的 pid（切换引擎后遗留），它的版本号
-        // 不是本引擎的 —— 不校验就会显示 "vMLX running 1.7.2"（实为 splash 的版本）。
+        // 不是本引擎的 —— 不校验就会把别的引擎的版本号安到它头上。
         guard pidBelongsToSlot(s), let pid = recordedPID(s), isAlive(pid) else { return nil }
         if let cached = versionCache[pid] { return cached }
         let r = run("/usr/sbin/lsof", ["-p", String(pid), "-a", "-d", "txt", "-Fn"])
@@ -4831,12 +3710,6 @@ enum Service {
         invalidateCachesIfEngineChanged(engine)
         if installedQueried[engine] == true { return installedCache[engine] }
         installedQueried[engine] = true
-        // vmlx 没有 --version（实测 rc=2）：版本号只能从 uv tool 的 dist-info 目录名解析。
-        // 必须在 run 之前 early-return —— 跑裸 vmlx 得 rc=1，进不了下面按 status==0 分发的 switch。
-        if engine == .vmlx {
-            installedCache[engine] = vmlxInstalledVersion()
-            return installedCache[engine]
-        }
         let r = run(s.bin, engine.versionArguments)
         let raw = (r.out + r.err).trimmingCharacters(in: .whitespacesAndNewlines)
         if r.status == 0 {
@@ -4845,16 +3718,6 @@ enum Service {
                 // "Splash 1.0.1" → 取最后一个 token
                 if let last = raw.split(separator: " ").last, last.contains(where: \.isNumber) {
                     installedCache[engine] = String(last)
-                }
-            case .mlx:
-                // 输出是多行：先有一行 `[mem] …` 调试行，然后是 `mlx-serve 26.9.5`、
-                // `mlx 0.32.2`… 直接取"最后一个 token"会拿到 `ds4 unknown` 里的 unknown，
-                // 所以定位以 "mlx-serve" 开头的那一行，取第二个 token。
-                for line in raw.split(separator: "\n") {
-                    let t = line.split(separator: " ")
-                    if t.first == "mlx-serve", t.count >= 2 {
-                        installedCache[engine] = String(t[1]); break
-                    }
                 }
             case .mfluxible:
                 // 实测 0.9.3 输出单行 "mfluxible 0.9.3"：定位首 token 为 mfluxible 的行取第二个。
@@ -4865,8 +3728,6 @@ enum Service {
                         installedCache[engine] = String(t[1]); break
                     }
                 }
-            case .vmlx:
-                break   // 不可达（上面已 early-return）；穷尽性需要
             case .sdcpp:
                 // 实测输出 "stable-diffusion.cpp version unknown, commit 6f3aac6"：
                 // 版本号字段是字面量 unknown，**唯一可辨识的是那条 commit hash**
@@ -4885,29 +3746,6 @@ enum Service {
 
     static func installedVersion() -> String? { installedVersion(activeSlot) }
 
-    /// vmlx 的版本号：uv tool / pipx 都把包元数据放在
-    /// `<venv>/lib/python3.X/site-packages/vmlx-<version>.dist-info`，
-    /// 从目录名截取即可，不 spawn 进程（vmlx 没有 --version）。
-    /// 找不到返回 nil → 上层按「未安装」处理，与既有引擎一致。
-    private static func vmlxInstalledVersion() -> String? {
-        let roots = [homeURL().path + "/.local/share/uv/tools/vmlx/lib",
-                     homeURL().path + "/.local/pipx/venvs/vmlx/lib"]
-        let fm = FileManager.default
-        for root in roots {
-            guard let pyDirs = try? fm.contentsOfDirectory(atPath: root) else { continue }
-            for pyDir in pyDirs {
-                let sp = (root as NSString)
-                    .appendingPathComponent((pyDir as NSString).appendingPathComponent("site-packages"))
-                guard let entries = try? fm.contentsOfDirectory(atPath: sp) else { continue }
-                for e in entries where e.hasPrefix("vmlx-") && e.hasSuffix(".dist-info") {
-                    let v = e.dropFirst("vmlx-".count).dropLast(".dist-info".count)
-                    if !v.isEmpty { return String(v) }
-                }
-            }
-        }
-        return nil
-    }
-
     // MARK: 引擎能力探测
 
     /// 引擎身份指纹 —— 用来判断"引擎被换过了"。
@@ -4918,9 +3756,7 @@ enum Service {
         let bin: String
         switch engine {
         case .splash:    bin = kSplashBin
-        case .mlx:       bin = kMlxBin
         case .mfluxible: bin = kMfluxibleBin
-        case .vmlx:      bin = kVmlxBin
         case .sdcpp:     bin = kSdCppBin
         }
         let link = (try? FileManager.default.destinationOfSymbolicLink(atPath: bin)) ?? bin
@@ -4993,51 +3829,6 @@ enum Service {
     /// 探测是否成功（用于区分"引擎确实不支持"和"根本问不到引擎"）
     static var flagsProbed: Bool { !serveFlags().isEmpty }
 
-    /// 启动前的跨 slot 内存预检（见 MemoryPreflight）。
-    ///
-    /// **必须在后台队列调用**：`estimatePeakGiB` 要遍历模型目录（几十上百 GB 的包，
-    /// 上千次 stat），主线程调会卡死菜单栏。`Service.start` 的调用方（App 的启停路径
-    /// 与 CLI）都已在后台/一次性进程里，满足这个前提。
-    ///
-    /// 返回 `(proceed, logLine)`：proceed 是用户是否同意继续（CLI 恒 true）；
-    /// logLine 是待写入引擎日志的预检结论 —— **由调用方在日志截断之后落盘**，
-    /// 否则会被 withSlotContext 里的 createFile 抹掉。
-    ///
-    /// CLI 下不弹窗（没有 UI），只产出 logLine；GUI 下由 MemoryPreflight 派发回主线程。
-    static func runMemoryPrecheck(cfg: Config, s: EngineSlot, peerSlot: EngineSlot)
-        -> (proceed: Bool, logLine: String?) {
-        guard let avail = MemoryPreflight.availableBytes() else {
-            return (true, nil)   // 读不到可用内存就不打扰用户、也不误记
-        }
-        let availGiB = avail / 1_073_741_824.0
-        let est = MemoryPreflight.estimatePeakGiB(s, cfg)
-        let headroom = availGiB - est
-        // 结论用统一格式记录，verdict 因 CLI/GUI 而异：
-        //   CLI 没有 NSApp 事件循环，runModal 无处可弹 —— 只判不弹、恒放行；
-        //   GUI 交给 decideProceed，它会在余量不足时弹 NSAlert 并返回用户的选择。
-        let verdict: String
-        let proceed: Bool
-        switch MemoryPreflight.decide(availableGiB: availGiB, estimatedGiB: est) {
-        case .ok:
-            proceed = true
-            verdict = "ok"
-        case .warn:
-            if cliMode {
-                proceed = true
-                verdict = "LOW (would warn in GUI)"
-            } else {
-                proceed = MemoryPreflight.decideProceed(
-                    cfg: cfg, slot: s, peerName: peerSlot.tab.displayName,
-                    availableGiB: availGiB, estimatedGiB: est, headroomGiB: headroom)
-                verdict = proceed ? "LOW — user chose to proceed" : "LOW — user cancelled"
-            }
-        }
-        let line = String(format:
-            "[Splash-MLX] memory precheck (%@): available %.1f GB - %@ estimated %.1f GB = %.1f GB headroom -> %@",
-            s.tab.displayName, availGiB, s.engine.displayName, est, headroom, verdict)
-        return (proceed, line)
-    }
-
     /// 启动指定 slot 的引擎进程。
     ///
     /// 整段跑在 `withSlotContext` 里：函数体内所有引擎相关的读取
@@ -5046,50 +3837,11 @@ enum Service {
     /// 这一百多行拼装逻辑就无需逐行改成参数传递，也不会出现「按 A 引擎探 flag、
     /// 给 B 引擎拼参数」的错配。
     static func start(cfg: Config, _ s: EngineSlot) -> String {
-        // ── 跨 slot 内存协调（批次3 T7）——必须在 withSlotContext **之外**做
-        //
-        // 两个理由：
-        // 1) 预检可能**阻塞几十秒**等用户点弹窗。若放在 withSlotContext 里，
-        //    那段时间全局上下文一直停在"已切换"状态，而主线程的 rebuildMenu/withTab
-        //    也在读写同一批全局量 —— 菜单可能渲染出另一侧的引擎，甚至互相覆盖。
-        //    批次1 写在 withSlotContext 上的线程纪律正是为此。
-        // 2) 这里用到的东西都不依赖全局量：managed/status/estimatePeakGiB/availableBytes
-        //    全部是纯 slot 实现，所以放在窗口外语义完全一致。
-        //
-        // 「另一个 slot 是否已被占用」是预检与 os-reserve 注入共同的判据：单引擎运行时
-        // 既不弹警告、也不注入（引擎默认 1/8 RAM 封顶够用，多留反而白占 KV 预算）。
-        // 用 `managed || status.up` 而非只看 managed：手工在终端起的引擎同样挤内存，
-        // 漏掉会低估压力。
-        let peerTab = (s.tab == .chat) ? Tab.image : Tab.chat
-        let peerSlot = slot(cfg, peerTab)
-        let peerOccupied = managed(peerSlot) || status(peerSlot).up
-        // 预检只警告不**自动**阻止 —— 决定权交给用户。但既然弹窗给了"取消"按钮，
-        // 就必须真的尊重它：否则那个按钮是摆设，用户点了取消却照样起进程，比不弹更糟。
-        //
-        // 预检产出的日志行**不在这里写**：下面 withSlotContext 一进来就会 createFile
-        // 把引擎日志截断（新进程 = 新日志），先写会被抹掉。所以先把文案攒下来，
-        // 等截断之后再落盘。
-        let precheckLog: String?
-        let proceed: Bool
-        if peerOccupied {
-            let r = runMemoryPrecheck(cfg: cfg, s: s, peerSlot: peerSlot)
-            proceed = r.proceed
-            precheckLog = r.logLine
-        } else {
-            proceed = true
-            precheckLog = nil
-        }
-        if !proceed {
-            return "start cancelled: memory headroom below "
-                + String(format: "%.0f GB", MemoryPreflight.kThresholdGiB)
-                + " (user declined the warning dialog)"
-        }
-
         // 下面整段仍在 withSlotContext 里：engineBin / activeEngine / engineLogErrPath /
         // cfg.serveArguments 都走全局量，切到目标 slot 才不会「按 A 引擎探 flag、
         // 给 B 引擎拼参数」。显式 return 把闭包结果带出去。
         //
-        // staleNote 在闭包里算、在日志被 createFile 截断**之后**落盘（同 precheckLog 的处理）：
+        // staleNote 在闭包里算、在日志被 createFile 截断**之后**落盘：
         // 自愈这件事必须留痕，否则用户只看到「这次能启动」，下次再遇到同样的陈旧 pidfile
         // 仍然无从判断是怎么好的。
         var staleNote: String?
@@ -5132,11 +3884,7 @@ enum Service {
             withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: engineLogOutPath, contents: nil)
         FileManager.default.createFile(atPath: engineLogErrPath, contents: nil)
-        // 预检结论在日志**截断之后**落盘：它在 withSlotContext 外面就算好了（预检会
-        // 阻塞等用户点弹窗，不能放在切换全局上下文的窗口里），但日志刚被上面两行清空，
-        // 所以在这里补写，否则结论会被抹掉、用户无从知道刚才弹没弹过窗。
-        if let line = precheckLog { appendEngineLog(line) }
-        // 陈旧 pidfile 的自愈记录同样只能在这里写（日志刚被上面两行清空）
+        // 陈旧 pidfile 的自愈记录只能在这里写（日志刚被上面两行清空）
         if let line = staleNote { appendEngineLog(line) }
 
         // ── 模型兼容性门（仅图像引擎）：配置里的模型引擎根本不认识时**拒绝 spawn** ──
@@ -5212,22 +3960,15 @@ enum Service {
                      + "libstable-diffusion.dylib 一起放到 /Applications/sd.cpp/；"
                      + "或用 SDCPP_BIN 指向已有二进制"
             }
-            let hint = activeEngine == .mlx ? "MLX_SERVE_BIN" : "SPLASH_BIN"
             return "engine not found: 未找到 \(activeEngine.displayName) 的可执行文件"
-                 + "（已扫 PATH、常见包管理器前缀与 \(hint)，均无可用二进制）"
+                 + "（已扫 PATH、常见包管理器前缀与 SPLASH_BIN，均无可用二进制）"
         }
         // PATH 由探测结果动态拼出（引擎目录在最前），不再写死 /opt/homebrew，
         // 否则装在其它 prefix 的引擎，其子进程会找不到配套命令。
         var env = ["PATH": engineLaunchPath,
                    "HOME": homeURL().path]
         // Splash 的 `--api-key` 默认值就是 SPLASH_API_KEY 环境变量，所以用环境变量注入。
-        // mlx-serve 26.10.1 起有 --api-key-env：serveArguments 已选择传
-        // `--api-key-env kMlxApiKeyEnvVar`，密钥从下面这个环境变量读，不落 argv；
-        // 老引擎（不认识 --api-key-env）走不到这条分支，密钥仍以 --api-key 直传。
         if activeEngine == .splash, !cfg.apiKey.isEmpty { env["SPLASH_API_KEY"] = cfg.apiKey }
-        if activeEngine == .mlx, !cfg.mlx.apiKey.isEmpty, Service.flagAvailable("--api-key-env") {
-            env[kMlxApiKeyEnvVar] = cfg.mlx.apiKey
-        }
         // mfluxible：配置全走环境变量（没有 serve flag），非空才注入。
         // LoRA 是启动时 bake 进模型的 —— 换模型/LoRA/量化必须重启进程才生效。
         if activeEngine == .mfluxible {
@@ -5263,23 +4004,7 @@ enum Service {
             // 这里保持不干预。
         }
 
-        // ── --os-reserve-gib 自动注入（方案B：argv 层，不动 serveArguments）
-        // 判据 peerOccupied 已在函数开头（withSlotContext 之外）算好。
-        // serveArguments 已处理「用户显式设过值」的情况，这里只在用户没设、
-        // 且双引擎并行时补 20 GiB，把内存留给 macOS，避免统一内存被引擎吃干后
-        // 系统整体开始 swap。用户显式设过的值完全尊重、绝不覆盖。
-        let injected = MemoryPreflight.osReserveArgs(
-            engine: activeEngine,
-            userSetReserveGiB: cfg.mlx.osReserveGib,
-            flagAvailable: flagAvailable("--os-reserve-gib"),
-            peerOccupied: peerOccupied)
-        if !injected.isEmpty {
-            // 显式留痕：serveArguments 是 --status / About / --engine-flags 显示的来源，
-            // 而注入发生在这一层，两者会不一致。日志里说清，避免用户以为没生效。
-            appendEngineLog("[Splash-MLX] dual-engine: injected \(injected.joined(separator: " ")) "
-                + "(not part of serveArguments; the args shown by --status omit it)")
-        }
-        let argv = [engineBin] + cfg.serveArguments + injected
+        let argv = [engineBin] + cfg.serveArguments
         guard let pid = spawnDetached(argv, env: env) else {
             return "start failed: posix_spawn returned \(errno)"
         }
@@ -5302,15 +4027,12 @@ enum Service {
     static func start(cfg: Config) -> String { start(cfg: cfg, activeSlot) }
 
     /// SIGTERM 后的优雅退出等待上限（秒），**按 slot 的引擎分档**：
-    ///   - mlx-serve 26.11.3：--shutdown-persist-secs 默认 45s，SIGTERM 后要把 SSD 层
-    ///     未落盘的 slice 写完 → 等 ≥46s（留 1s 余量）。旧版只等 2s 就 SIGKILL，
-    ///     会截断前缀缓存落盘，正好抵消 prefix-cache-disk 的收益。
-    ///     用户显式设了 shutdownPersistSecs 时跟随该值（单一真相：从 cfg.mlx 读）。
     ///   - Splash 1.7.1：SIGTERM 给持久缓存最新恢复点最多 6s 落盘，引擎自身 15s 后
     ///     强杀仍在跑的内核 → 等 ≥16s 覆盖其内部窗口。
+    ///   - mfluxible：uvicorn 收 SIGTERM 即优雅退出，8s 短窗口足够。
+    ///   - sd.cpp：C++ 单进程，10s 让在跑的采样把当前 step 收尾。
     ///
-    /// 分档依据必须是 `s.engine`（要停的那个进程），不能是 `cfg?.engine`（激活页签的镜像）：
-    /// 停 Image 时用 mlx 的 46s 窗口去等 mfluxible，纯属白等 38 秒。
+    /// 分档依据必须是 `s.engine`（要停的那个进程），不能是 `cfg?.engine`（激活页签的镜像）。
     private static func stopGraceSeconds(cfg: Config?, _ s: EngineSlot) -> TimeInterval {
         switch s.engine {
         case .splash:
@@ -5319,16 +4041,6 @@ enum Service {
             // uvicorn 收 SIGTERM 即优雅退出，没有 LLM 那种 SSD 落盘窗口；
             // 给 8s 短窗口足够（生成中的请求会被中断，图像引擎无状态可落盘）
             return 8.0
-        case .vmlx:
-            // uvicorn/FastAPI 收 SIGTERM 优雅退出；比 mfluxible 的 8s 稍长，
-            // 给 vMLX 的 SSD block cache 一点落盘窗口
-            return 12.0
-        case .mlx:
-            // 非负整数才采纳（"0" 合法 = 引擎不落盘，立即退）；非法值退回默认 45
-            if let raw = cfg?.mlx.shutdownPersistSecs, !raw.isEmpty, let n = Int(raw), n >= 0 {
-                return TimeInterval(n) + 1.0
-            }
-            return 46.0
         case .sdcpp:
             // sd-server 是 C++ 单进程（无 uvicorn 那种优雅关闭钩子），也没有 LLM 侧的
             // SSD 持久缓存要落盘 —— 唯一在途状态是异步 job 队列（内存里，丢了就丢了）。
@@ -5356,6 +4068,45 @@ enum Service {
                              &info, Int32(MemoryLayout<proc_bsdinfo>.stride))
         if n == Int32(MemoryLayout<proc_bsdinfo>.stride) { return info.pbi_status == kSZOMB }
         return false
+    }
+
+    /// 回收**这一个**子进程（若它已是僵尸）。返回是否真的收到了。
+    ///
+    /// `waitpid(pid, WNOHANG)` 三种结果：
+    ///   - 返回 pid  → 收到一个已退出的子进程，进程表里那条 `Z` 行消失
+    ///   - 返回 0    → 是子进程但还活着，什么都不做
+    ///   - 返回 -1   → `ECHILD`：不是本进程的子进程（CLI 停 GUI 起的服务、
+    ///                 App 重启后接管的旧服务，或已被别人收过）
+    ///
+    /// 第三种情况**不是错误**，是常态 —— 所以不记日志、不重试。
+    @discardableResult
+    private static func reapChild(_ pid: pid_t) -> Bool {
+        var status: Int32 = 0
+        return waitpid(pid, &status, WNOHANG) == pid
+    }
+
+    /// 收割所有已退出但未回收的子进程。
+    ///
+    /// 为什么必须有它：`spawnDetached` 用 posix_spawn 拉起的进程都是**本 App 的子进程**，
+    /// 而 App 没有任何 SIGCHLD handler（也没设 `signal(SIGCHLD, SIG_IGN)`）。
+    /// 子进程退出后若没人 `waitpid`，内核就留一条僵尸记录 —— 不占内存、不占 CPU，
+    /// 但 pid 一直被占着，直到 App 自己退出。`stop()` 里只在"我们主动杀"的那几条
+    /// 路径上收了尸，**引擎自行崩溃**的路径没人管，于是僵尸就那么挂着。
+    /// 实测见过：mfluxible 的日志里 "pid 26632 ... zombie, never reaped"。
+    ///
+    /// 循环 `WNOHANG` 直到返回 ≤ 0：一次调用把所有攒着的都清掉，不留尾巴。
+    /// 返回收割了几个，仅用于日志/调试。
+    ///
+    /// **不设 `signal(SIGCHLD, SIG_IGN)`**：那会让内核自动回收（确实永不产生僵尸），
+    /// 但同时让 `waitpid` 一律返回 `ECHILD`，`hasExited()` 里"判自己子进程死没死"
+    /// 的逻辑会全面失效，每次停引擎都要死等满窗口（Splash 16s）。
+    /// 用显式收割换那点收益不值得。
+    @discardableResult
+    static func reapAllChildren() -> Int {
+        var status: Int32 = 0
+        var n = 0
+        while waitpid(-1, &status, WNOHANG) > 0 { n += 1 }
+        return n
     }
 
     /// 轮询等待进程退出：每 0.5s 查一次，**进程已死立即继续**，
@@ -5407,12 +4158,40 @@ enum Service {
                 try? FileManager.default.removeItem(at: s.pidURL)
             }
         }
-        for p in pidsOnPort(s) where !killed.contains(p) {
+        // ── 端口兜底清理 ──
+        //
+        // 走到这里说明 pidfile 那条路没用上（文件丢/记的是过期 pid/归属不符），
+        // 但端口上确实有东西在占有 —— 按端口找出来的 pid 同样要**等到它退出**，
+        // 不能发完信号就走。
+        //
+        // 这里曾漏掉等待：老代码只 `kill(p, SIGTERM)` + 记进 killed，sleep 1 秒后
+        // 再 SIGKILL，**从不 waitpid**。而本 App 是这些进程的父进程，子进程退出后
+        // 不 waitpid 就会留成僵尸（`Z` 状态，pid 一直被占着）。实测证据：
+        // ~/.mfluxible/logs/mfluxible-8420.log 第 2 行
+        //   "recovered from a stale pidfile (pid 26632 process already exited
+        //    (zombie, never reaped))"
+        // 就是这条路径留下的。上面 pidState==.ours 那条分支走 waitExitOrKill 因而
+        // 会收尸，两条路径不对称才是问题本体 —— 现在改成对称。
+        let portPids = pidsOnPort(s)
+        let newlySignalled = portPids.filter { !killed.contains($0) }
+        for p in newlySignalled {
             kill(p, SIGTERM)
             killed.append(p)
         }
-        Thread.sleep(forTimeInterval: 1.0)
-        for p in pidsOnPort(s) { kill(p, SIGKILL) }
+        // 只等这一轮真正发过信号的进程（killed 里还可能有 pidfile 那条路的 pid，
+        // 它已经在上面 waitExitOrKill 过了，重复等只是空转 2 秒）
+        for p in newlySignalled {
+            waitExitOrKill(p, grace: 2.0)
+        }
+        // SIGTERM 被忽略的残余：补 SIGKILL 并收尸
+        for p in pidsOnPort(s) {
+            kill(p, SIGKILL)
+            if !killed.contains(p) { killed.append(p) }
+            _ = reapChild(p)
+        }
+        // 最后统一收割一次：把此前因崩溃/端口清理留下的任何僵尸都收掉。
+        // 这一步不依赖 killed 列表，纯粹是"父亲该干的事"。
+        reapAllChildren()
         try? FileManager.default.removeItem(at: s.pidURL)
         return killed.isEmpty ? "nothing to stop" : "stopped pid=\(killed.map(String.init).joined(separator: ","))"
     }
@@ -5427,7 +4206,7 @@ enum Service {
 
     static func restart(cfg: Config) -> String { restart(cfg: cfg, activeSlot) }
 
-    /// mlx-serve 的 `generation_tokens_total` 是**累计**值，没有现成的实时速率，
+    /// Splash 的 `generation_tokens_total` 是**累计**值，没有现成的实时速率，
     /// 只能拿相邻两次采样求差。这是唯一需要跨调用保存的状态。
     /// 上一次采样的 (输出 token 累计, 实际解码耗时累计)。
     /// 用**解码耗时**而不是墙上时间做分母 —— 详见 status() 里的说明。
@@ -5435,30 +4214,10 @@ enum Service {
     /// 两个 token 来源各有盲区，需要同时跟踪：见 status() 里的说明。
     /// 上一次采样的 (输出 token 累计, 解码耗时累计, 实时 token 累计)。
     /// 两个 token 来源各有盲区，需要同时跟踪：见 status() 里的说明。
-    ///
-    /// **按端口分键**：mlx-serve 的计数器是**每进程累计值**，而双引擎并行时
-    /// `refresh()` 每一轮都要探 Chat 与 Image 两个 slot。共用一份基线会有两种错法：
-    ///   ① 拿 Chat 的累计值去减 Image 端口的累计值 → 算出离谱的 tok/s；
-    ///   ② 图像引擎分支每轮都要清基线（防错法①），于是 Chat 的基线刚建就被抹掉，
-    ///      速率**永远**出不来。
-    /// 按端口存就两全：各引擎的累计量互不干扰，也不需要任何清理动作。
-    private static var lastMLXSample: [String: (t: Date, outTokens: Double, decodeSeconds: Double, live: Double)] = [:]
-    /// 最近一次真正测到的非零速率。窗口一旦没撞上生成就会返回 0，
-    /// 靠它把上一个真实值留住，并在菜单里标出"多久之前测的"。同样按端口分键。
-    private static var lastMLXRate: [String: (value: Double, at: Date)] = [:]
-    /// 超过这个年龄就不再显示速率（说明确实空闲了）
-    /// 生成结束后速率还保留多久（用户指定 2 秒）。
-    private static let kMLXRateMaxAge: Double = 2
-    /// live 计数的历史采样（约 6 秒窗口），按端口分键。
-    /// `generation_tokens_live` 的更新粒度约 1.6 秒 —— 用 1 秒轮询窗口算差值，
-    /// 会一会儿是 0、一会儿一次吞掉一整批（实测显示 273、367，而真实只有 184）。
-    /// 所以拿 ~2.5 秒前的采样做基线，跨过它的更新粒度，得到平滑且准确的速率。
-    private static var mlxLiveHistory: [String: [(t: Date, v: Double)]] = [:]
-
     /// Splash 瞬时速率的基线：上一次采样的 (解码输出 token 累计, 解码耗时累计 ms)，按端口分键。
     /// Splash 的 `metrics.decode_tokens_per_second` 是**启动以来的累计均值**（总 token ÷ 总解码耗时，
     /// 实测 248003÷2644.5=93.78 与自报值逐位吻合），被历史请求摊薄、几乎不动，低估当前速度约 1/3。
-    /// 改用相邻两次采样的增量 Δtoken ÷ Δ解码耗时，才是「当前」解码速率。与 lastMLXSample 同理按端口分键。
+    /// 改用相邻两次采样的增量 Δtoken ÷ Δ解码耗时，才是「当前」解码速率。按端口分键。
     private static var lastSplashSample: [String: (tokens: Double, wallMs: Double)] = [:]
 
     /// 状态探测。已暂停（进程冻结）时直接短路，避免每次轮询都等 curl 超时。
@@ -5496,8 +4255,7 @@ enum Service {
         if sl.engine == .mfluxible {
             // 图像引擎没有 metrics/速率语义：/health 一个端点就给存活 + 模型就绪 + 内存。
             // model_loaded=false 表示还在下载/量化（首次可能很久），菜单据此显示 loading。
-            // 无需清理 MLX 速率基线：基线已按端口分键（见 lastMLXSample 注释），
-            // 图像引擎的探测不会再影响 Chat 侧的累计量。
+            // 无需清理速率基线：基线已按端口分键，图像引擎的探测不会影响 Chat 侧。
             let h = httpGet(sl.baseURL + sl.healthPath)
             guard h.status == 0, let data = h.out.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -5516,245 +4274,6 @@ enum Service {
             }
             return s
         }
-        if sl.engine == .mlx {
-            // 速率基线按本 slot 的端口取：两个引擎并行探测时各自独立累计，
-            // 既不会跨端口相减算出离谱数字，也不会被另一侧的探测清掉。
-            let rateKey = sl.port
-            // 顺序很关键：**先取 /metrics.json**。它能解析出 gauges/counters 就同时证明了
-            // "服务活着"和"有数据"，于是这次轮询只需 1 个进程而不是 2 个
-            // —— 进程创建才是轮询开销的大头，这一下砍掉一半。
-            let m = httpGet(sl.baseURL + "/metrics.json")
-            // 这里有两种"没数据"的形态，必须都挡住：
-            //   1) 没开 --metrics  → 返回合法 JSON `{"error":"metrics not enabled …"}`
-            //   2) 模型没加载完    → 返回纯文本 `upstream connect failed: …`
-            // 只看"能不能解析成 JSON"会把第 1 种误判成有数据（解析成功、然后全 0）。
-            guard m.status == 0, let md = m.out.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: md) as? [String: Any],
-                  obj["gauges"] != nil || obj["counters"] != nil
-            else {
-                // 拿不到 metrics（模型加载中 / 未开 metrics）：退回 /health 只判存活，
-                // 这样"引擎在跑但模型未就绪"仍能被正确识别
-                let h = httpGet(sl.baseURL + "/health")
-                if h.status == 0, !h.out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    s.up = true
-                }
-                return s
-            }
-            s.up = true          // metrics 拿到了 —— 服务必然活着
-            s.metricsAvailable = true
-            let g = (obj["gauges"] as? [String: Any]) ?? [:]
-            if let mb = num(g["memory_mb"]) { s.residentGB = mb / 1024.0 }
-            if let gp = num(g["gpu_utilization_pct"]) { s.gpuPct = gp }
-            if let n = num(g["requests_running"]) { s.reqRunning = Int(n) }
-            if let n = num(g["requests_waiting"]) { s.reqWaiting = Int(n) }
-            // TTFT：直方图只给 count/sum，取平均。
-            // 注意 Splash 报的是 p50、这里算的是均值 —— 所以菜单里两边都只写 "TTFT"，不写 p50
-            if let h = obj["histograms"] as? [String: Any],
-               let tt = h["time_to_first_token_seconds"] as? [String: Any],
-               let cnt = num(tt["count"]), cnt > 0, let sum = num(tt["sum"]) {
-                s.ttftP50 = sum / cnt * 1000.0
-            }
-            // 实时解码速度 = Δ(累计生成 token) / Δ(真实经过时间)
-            // 速率来源用 gauges.generation_tokens_live，**不要用直方图**。
-            //
-            // 踩过的坑：histograms.output_tokens.sum 只在**请求完成时**才累加 ——
-            // 实测长生成期间它纹丝不动（3379 → 3379 → 3379），直到请求结束才跳到 4279。
-            // 而 WorkBuddy 的 agent 生成动辄几十秒，于是整个生成过程都算不出速率，
-            // 菜单一直显示 idle（用户看到的正是这个）。
-            //
-            // generation_tokens_live 是**包含进行中请求**的实时累计量
-            // （实测生成中持续增长：3403 → 3761 → 4118）。
-            // 生成是连续的、会铺满整个轮询窗口，所以这里用墙上时间做分母不会被摊薄
-            // —— 被摊薄的是"短请求落在长窗口里"那种情况，长生成不适用。
-            let hh = (obj["histograms"] as? [String: Any]) ?? [:]
-            let outSum = num((hh["output_tokens"] as? [String: Any])?["sum"]) ?? 0
-            let decSum = num((hh["decode_time_seconds"] as? [String: Any])?["sum"]) ?? 0
-            if let live = num(g["generation_tokens_live"]) {
-                let now = Date()
-                // **每次采样都记**，空闲时也记 —— 否则生成刚开始时历史是空的，
-                // 要等到第 2 次采样才有基线，首次出数就慢了一拍。
-                var history = mlxLiveHistory[rateKey] ?? []
-                history.append((now, live))
-                history.removeAll { now.timeIntervalSince($0.t) > 6 }
-                mlxLiveHistory[rateKey] = history
-                if let prev = lastMLXSample[rateKey] {
-                    var rate: Double?
-                    let dOut = outSum - prev.outTokens
-                    let dDec = decSum - prev.decodeSeconds
-                    if dOut > 0, dDec > 0.05 {
-                        // ① 直方图：窗口内有请求**完成**时最精确（分母是真实解码耗时，不摊薄）
-                        rate = dOut / dDec
-                    } else if s.reqRunning > 0 {
-                        // ② 实时累计量：长生成期间直方图一动不动，只有它可靠。
-                        //
-                        // 必须用 requests_running 把这条路径限制在"确实有请求在跑"时：
-                        // 生成结束后 live 计数就不动了，再拿它算差值会得到一路衰减的假值
-                        // （实测 123 → 48 → …），而这时正确的做法是保留上一个准确值。
-                        //    基线要往前取 ~2.5 秒 —— 它的更新粒度约 1.6 秒，
-                        //    用 1 秒窗口会一次吞掉一整批，算出来虚高（实测 367 vs 真实 184）。
-                        // 优先取 ~2.5 秒前的基线（跨过计数器约 1.6 秒的刷新粒度），
-                        // 但刚进入生成时还没有那么早的样本 —— 这时退回用最老的样本，
-                        // 宁可数字略糙也要尽早出数（原来越是等基线越显得"迟了 2-3 秒"）。
-                        let base = history.first { now.timeIntervalSince($0.t) >= 2.5 }
-                                ?? history.first
-                        if let base = base, base.t < now {
-                            let dLive = live - base.v
-                            let dt = now.timeIntervalSince(base.t)
-                            if dLive > 0, dt > 0 { rate = dLive / dt }
-                        }
-                    }
-                    if let r = rate, r > 0 {
-                        lastMLXRate[rateKey] = (r, now)
-                        s.tps = r
-                    }
-                    lastMLXSample[rateKey] = (now, outSum, decSum, live)
-                } else {
-                    lastMLXSample[rateKey] = (now, outSum, decSum, live)   // 第一次采样只记录基线
-                }
-                // 本窗口没生成（绝大多数窗口都如此）：沿用上次实测值并标出年龄，
-                // 超过 kMLXRateMaxAge 才当真空闲。否则菜单几乎永远显示 0，
-                // 用户根本没机会看到真实的 tok/s。
-                if s.tps == 0, let lr = lastMLXRate[rateKey] {
-                    let age = now.timeIntervalSince(lr.at)
-                    if age <= kMLXRateMaxAge {
-                        s.tps = lr.value
-                        s.tpsStaleSeconds = age
-                    }
-                }
-            }
-            return s
-        }
-        if sl.engine == .vmlx {
-            // vMLX **只有 /health 可用**：/metrics、/metrics.json、/stats 实测全是 404
-            // （三个都探过，不是"没开 metrics"那种可救济的 404 —— 端点根本不存在）。
-            // 好在 /health 里报的东西足够填满菜单要的每一项（字段名逐字实测）：
-            //   last_request.decode.tps                最后一条**已完成**请求的实测解码速度
-            //   last_request.speculative.acceptance    投机解码接受率（0~1 小数）
-            //   last_request.ttft_s                    TTFT，单位**秒**
-            //   last_request.finished_at               该请求完成时刻（epoch 秒，Double）
-            //   memory.active_mb                       常驻内存，单位 **MB**（不是字节）
-            //   request_lifecycle.*                    实时生命周期计数
-            //   max_prompt_tokens                      上下文上限
-            // 解析一律走 num()：vmlx 的 JSON 里 active_request_count 是 Int、
-            // active_mb / finished_at 是 Double，直接 `as? Double` 会漏掉前者
-            // （`as? Int` 又会漏掉后者），num() 两种混型都能吃。
-            //
-            // 这个分支必须**自带 return**：落到下面的 Splash 兜底分支会去读
-            // `/health` 里的 `metrics` 键，而 vmlx 的 /health 没有这个键 ——
-            // 那正是"vmlx 下 tok/s 恒为 0"的根因，一行都不会被填上。
-            let h = httpGet(sl.baseURL + sl.healthPath)
-            guard h.status == 0, let data = h.out.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return s
-            }
-            s.up = true      // HTTP 通了就算活着，与 model_loaded 无关（loading 也是活着）
-            // 内存：vmlx 报的是 MB，别的分支存的是 GiB（那边拿到的是字节，除 2^30）。
-            // 这里 MB → GiB 只需 /1024，**不要再除 2^30**，否则会小三个数量级。
-            if let mem = obj["memory"] as? [String: Any], let mb = num(mem["active_mb"]) {
-                s.residentGB = mb / 1024.0
-            }
-            if let mc = num(obj["max_prompt_tokens"]) { s.maxContext = Int(mc) }
-            // 忙判定：vmlx 的推理全在 GPU 上，进程 CPU 几乎不涨，靠 CPU 判忙不可行
-            // —— 与下面 Splash 分支里那条教训完全同源（"不能靠 CPU 判断 —— 那会让
-            // 菜单栏的速度永远不显示"）。它自己报了真实生命周期计数，直接读：
-            //   active_request_count     在飞的请求数（含还没进调度器的）
-            //   scheduler_running_count  已在解码的
-            // 两者有重叠，取较大值（不能相加）。填好之后 slotBusy() 里
-            // `status(of: tab).reqRunning > 0` 那条路径才对 vmlx 生效；
-            // CPU 那条路径一字未改（改了会影响另外两个引擎）。
-            if let lc = obj["request_lifecycle"] as? [String: Any] {
-                let active = num(lc["active_request_count"]) ?? 0
-                let running = num(lc["scheduler_running_count"]) ?? 0
-                s.reqRunning = Int(max(active, running))
-                s.reqWaiting = Int(num(lc["scheduler_waiting_count"]) ?? 0)
-            }
-            // 速率：vmlx **没有**任何实时累计量可用。实测（一次 29 秒的生成，
-            // 期间每 0.7 秒采样一次 /health）last_request.seq 与 decode.tps 全程定格
-            // （162 / 5.6 一动不动），只有 active_request_count 会 0 → 1 → 0，
-            // 请求结束的瞬间 last_request 才整体翻页（seq 163 / 7.5）。
-            // 所以这个引擎的 tok/s 只能是「上一条已完成请求的实测值」，
-            // 用 finished_at 算年龄填进 tpsStaleSeconds（-1 = 新鲜，>=0 = 旧值年龄，
-            // 显示层据此在菜单里写 "(Ns ago)"）。
-            //
-            // 陈旧度分三段，语义与 mlx 侧 kMLXRateMaxAge 对齐：
-            //   ① 刚完成（age <= kMLXRateMaxAge）：就是刚测到的值，如实报并标年龄；
-            //   ② 正在生成（reqRunning > 0）：沿用上一条请求的实测值，年龄照实标 ——
-            //      这是这个引擎**唯一**能拿到的数字，不沿用的话 29 秒的生成期间
-            //      菜单栏一直空着（用户报的正是"不显示 tok/s"），而 ①②之间
-            //      差的不是准确性而是"有没有数"。同模型相邻请求的速率量级接近
-            //      （实测 5.6 / 5.7 / 7.5），作为"当前速度"够用；
-            //   ③ 既空闲又超龄：归零，当作真空闲（这条就是既有 2 秒规则的原文）。
-            // 若要把 ② 收紧成严格 2 秒（生成期间也不显示旧值），
-            // 只需删掉下面条件里的 `|| s.reqRunning > 0`。
-            // accept 的哨兵：-1 = 「这个引擎根本没有投机解码，这个数字不存在」。
-            // batched 模式下 speculative 恒为 null（上方实测），冷启动时连 last_request
-            // 都没有 —— 两种情形都不该显示 "accept 0.0%"：那是假数据，用户会以为
-            // 接受率真掉到 0 了。显示层见 accept < 0 就整段省略。
-            // Splash / mlx / mfluxible 三个分支永远给 >= 0（见各自赋值点），不会触发省略。
-            s.accept = -1
-            if let lr = obj["last_request"] as? [String: Any] {
-                let fin = num(lr["finished_at"])
-                // 时钟回拨 / 服务端时钟略快时 age 可能为负，钳到 0 免得显示 "(0s ago)"
-                // 之外还出现负数年龄。没有 finished_at 时按"刚完成"处理（age=0）。
-                let age = fin.map { max(0, Date().timeIntervalSince1970 - $0) } ?? 0
-                let completion = num(lr["completion_tokens"]) ?? 0
-                // vmlx 两种引擎的 last_request 结构**不一样**，必须判别处理（均真机实测）：
-                //   SimpleEngine（bundle 内置 drafter 在跑）：decode 是对象，
-                //     decode.tps 是**解码**速率；ttft_s 才是真正的首字延迟
-                //     （实测 ttft_s=1.956 与 decode.seconds=112.3 差两个数量级）。
-                //   BatchedEngine（--no-bundled-dflash2，本工程默认路径）：decode **恒为 null**、
-                //     speculative 也是 null，且 ttft_s 实测等于**请求总时长** —— 三组对照：
-                //       60tok → ttft_s=0.6728 墙钟 0.685s
-                //      300tok → ttft_s=3.0260 墙钟 3.033s
-                //      600tok → ttft_s=5.8917 墙钟 5.899s（误差 <2%）
-                //     所以速率只能 completion_tokens / ttft_s 反算，而 ttft_s **绝不能**
-                //     再当 TTFT 显示，否则 600 token 的请求会打出假的 "TTFT 5891 ms"。
-                // 反算出来的是**端到端**速率（含 prefill），严格说比纯解码速率略低；
-                // 但菜单要回答的是"这次跑得多快"，且长上下文下 prefill 占比很小，
-                // 所以按团队决定采用该口径（若日后要改成扣掉 prefill 的纯解码速率，
-                // 只改这一处即可）。
-                var rate: Double = 0
-                if let dec = lr["decode"] as? [String: Any] {
-                    rate = num(dec["tps"]) ?? 0
-                    // ttft_s 是**秒**，Status.ttftP50 的契约是**毫秒**（显示层直接 %.0f ms）
-                    if let ttft = num(lr["ttft_s"]) { s.ttftP50 = ttft * 1000.0 }
-                } else {
-                    if let total = num(lr["ttft_s"]), total > 0, completion > 0 {
-                        // **减掉 prefill 是为了得到「解码速率」而不是端到端速率。**
-                        // batched 模式的 ttft_s 是请求总时长（含 prefill），直接拿
-                        // completion/total 当 tok/s 在长上下文冷启动时会严重低估：
-                        // 50k 提示 prefill≈42s，600 tok 答案若不减 prefill 会显示 13 tok/s，
-                        // 而真实解码其实 ~100 tok/s（差 8×）。短提示下 prefill 只几十毫秒，
-                        // 减不减几乎无差别（实测 16 tok / 0.0437s）。
-                        // max(0.001,…) 防 total ≤ prefill（时钟抖动/取整）时除零或得负数。
-                        let pre = num((lr["prefill"] as? [String: Any])?["seconds"]) ?? 0
-                        rate = completion / max(0.001, total - pre)
-                    }
-                    // batched 模式读不到真正的首字延迟，退一步用 prefill 耗时当可见近似
-                    // —— 它只是 prefill，不是完整 TTFT；命中前缀缓存时两者接近。
-                    if let pre = lr["prefill"] as? [String: Any], let ps = num(pre["seconds"]) {
-                        s.ttftP50 = ps * 1000.0
-                    }
-                }
-                if rate > 0, age <= kMLXRateMaxAge || s.reqRunning > 0 {
-                    s.tps = rate
-                    s.tpsStaleSeconds = age
-                }
-                // acceptance 是 0~1 小数：显示层自己乘 100（"accept %.1f%%"），
-                // 这里绝不能先转成百分数，否则会显示 5444.0%
-                if let spec = lr["speculative"] as? [String: Any],
-                   let a = num(spec["acceptance"]) { s.accept = a }
-            }
-            // 没有 last_request（刚启动、一次都没请求过）：上面整块跳过，
-            // tps / ttftP50 保持 0，up 已置 true —— 不出现 NaN，也不崩。
-            return s
-        }
-        // 换回 Splash 时清掉**这个端口**的 mlx 基线，避免下次同一端口又跑 mlx 时
-        // 拿旧累计值相减算出离谱差值。只清本端口的：Chat 若是 mlx，它的基线在
-        // 另一个端口上，不该被 Image/Splash 侧的探测波及（双引擎并行的关键点）。
-        mlxLiveHistory.removeValue(forKey: sl.port)
-        lastMLXSample.removeValue(forKey: sl.port)
-        lastMLXRate.removeValue(forKey: sl.port)
         // Splash 的 /status 既报健康也报数据，同一个端点，所以这次请求在 Splash 路径下才需要
         let r = httpGet(sl.baseURL + sl.healthPath)
         guard r.status == 0,
@@ -5782,7 +4301,7 @@ enum Service {
         if let m = obj["metrics"] as? [String: Any] {
             // Splash 的 /status 自带完整 metrics（decode/prefill 速率、ttft、accept），
             // 拿到了就等于「指标可用」。不置位的话 `--rate` 会一直打 metrics=no，
-            // 读起来像"引擎没开 metrics"，误导排障（本字段原先只有 mlx 分支设置）。
+            // 读起来像"引擎没开 metrics"，误导排障。
             s.metricsAvailable = true
             // 瞬时解码速率 = Δ(解码输出 token 累计) ÷ Δ(解码耗时累计)。
             // **不用**引擎的 decode_tokens_per_second —— 那是启动以来的累计均值
@@ -5841,357 +4360,6 @@ enum Service {
         }
         guard rc == 0 else { return 0 }
         return Double(ru.ri_phys_footprint) / 1_073_741_824.0
-    }
-}
-
-// MARK: - 内存预检与 --os-reserve-gib 注入（批次3 T7）
-
-/// 双引擎并行下的内存余量预检，以及 mlx 侧 `--os-reserve-gib` 的自动注入。
-///
-/// 两件事都源于同一个物理约束：Mac 的 GPU 与 CPU 共享统一内存，两个引擎同时
-/// 跑就会互相挤占，一旦超配系统开始 swap，推理速度会从 tok/s 掉到近乎停摆。
-/// 引擎自身的内存预检只看**它自己**这一侧，看不见另一个引擎 —— 所以必须在
-/// App 层做跨 slot 的协调。
-///
-/// 设计原则（与 dual-engine-DESIGN.md §5.2 一致）：
-/// **只警告，绝不阻止启动**。所有峰值数字都是估算，估错了顶多多弹一次窗；
-/// 若拿它当硬门槛，估算偏差就会变成"用户想启动却被拦住"的严重故障。
-enum MemoryPreflight {
-
-    /// 余量阈值（GiB）。低于它就弹警告。用户已定值。
-    static let kThresholdGiB: Double = 15
-
-    /// 双引擎并行时给 mlx 自动注入的 OS 保留量（GiB）。
-    static let kAutoOsReserveGiB: String = "20"
-
-    // MARK: 可用内存
-
-    /// 当前系统可用内存（字节）。
-    ///
-    /// **口径 = free + speculative**，取自 macOS 原生的
-    /// `host_statistics64(HOST_VM_INFO64)`。
-    ///
-    /// 为什么不用 free + inactive：inactive 里含大量不可立即回收的脏页与匿名页。
-    /// 实测本机（128 GB 物理内存、两引擎都停）free+inactive ≈ 97 GB，而
-    /// free+speculative 只有 ≈51 GB —— 前者明显高估，会导致「该警告时不警告」，
-    /// 恰好是本功能要防的失效方向。speculative 是预读文件缓存，可立即回收。
-    /// 实测验证过它跟随真实占用变化：分配并 touch 4 GB 后重测，下降 3.89 GB。
-    ///
-    /// 也不用 `os_proc_available_memory()`：该 API 在 SDK 里标注
-    /// `API_UNAVAILABLE(macos) API_AVAILABLE(ios(13.0), tvos(13.0), watchos(6.0))`，
-    /// Swift 直接编译失败；用 dlsym 绕过虽能取到符号，但**返回 0 字节**（macOS 上是
-    /// 空实现）。若硬用，「可用内存」恒为 0 → 阈值判断永远成立 → 每次启动第二个
-    /// 引擎都弹警告，且不会崩溃、极难被发现。
-    ///
-    /// 返回 nil 表示读不到（host_statistics64 失败）—— 调用方应当跳过预检，
-    /// 而不是按 0 处理（按 0 会变成永远弹警告）。
-    static func availableBytes() -> Double? {
-        let host = mach_host_self()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
-        var stats = vm_statistics64_data_t()
-        let kr = withUnsafeMutablePointer(to: &stats) { ptr -> kern_return_t in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(host, HOST_VM_INFO64, $0, &count)
-            }
-        }
-        guard kr == KERN_SUCCESS else { return nil }
-        var pageSize: vm_size_t = 0
-        host_page_size(host, &pageSize)
-        guard pageSize > 0 else { return nil }
-        let page = Double(pageSize)
-        return (Double(stats.free_count) + Double(stats.speculative_count)) * page
-    }
-
-    // MARK: 峰值估算
-
-    /// 模型包在磁盘上的体积（字节）。遍历目录求和，结果按路径缓存。
-    ///
-    /// 为什么要缓存：模型包动辄几十上百 GB，遍历一次是上千次 stat；而预检在每次
-    /// 启动第二个引擎前都会跑。模型包内容基本不变，缓存一次即可。
-    /// 加锁是因为预检跑在后台队列上，可能与另一次启动并发。
-    private static let folderCacheLock = NSLock()
-    private static var folderCache: [String: Double] = [:]
-
-    static func folderBytes(_ path: String) -> Double {
-        guard !path.isEmpty else { return 0 }
-        folderCacheLock.lock()
-        if let hit = folderCache[path] { folderCacheLock.unlock(); return hit }
-        folderCacheLock.unlock()
-
-        var total: Double = 0
-        let fm = FileManager.default
-        if let en = fm.enumerator(atPath: path) {
-            while let rel = en.nextObject() as? String {
-                let full = (path as NSString).appendingPathComponent(rel)
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
-                // 只累计普通文件（目录本身的元数据体积不计）
-                if let attrs = try? fm.attributesOfItem(atPath: full),
-                   let n = attrs[.size] as? NSNumber {
-                    total += n.doubleValue
-                }
-            }
-        }
-        folderCacheLock.lock()
-        folderCache[path] = total
-        folderCacheLock.unlock()
-        return total
-    }
-
-    /// 单文件字节数（测不到 / 不是普通文件时返回 0 —— 与 folderBytes 同一 fail-open 纪律）。
-    ///
-    /// 与 folderBytes 并列而非合并：folderBytes 是**目录**递归求和，sd.cpp 的三件套
-    /// 是三个独立文件（扩散 .gguf / VAE / text encoder），拿目录函数测会得到 0。
-    /// 不做缓存：只在内存预检时调用三次，且路径可能被用户随时改掉（缓存会读到旧值）。
-    ///
-    /// **必须显式排除目录**：`attributesOfItem` 对目录也会返回 `.size`（inode 自身
-    /// 的大小，实测 256 B），不判类型就会把一个目录当成"256 字节的权重"，
-    /// 而这是**低估**方向 —— 少报内存正是内存预检最不能犯的错。
-    static func fileBytes(_ path: String) -> Double {
-        guard !path.isEmpty else { return 0 }
-        guard let a = try? FileManager.default.attributesOfItem(atPath: path),
-              (a[.type] as? FileAttributeType) == .typeRegular else { return 0 }
-        return Double((a[.size] as? NSNumber)?.int64Value ?? 0)
-    }
-
-    /// 解析 ctx-size 配置值为 token 数。支持纯数字与 K/M 后缀
-    /// （1K=1024，与菜单档位 "32K"→32768 的口径一致，不是 1000）。
-    /// 空值 / 非法值返回 nil —— 调用方用保守默认。
-    static func ctxTokens(_ raw: String) -> Double? {
-        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !v.isEmpty else { return nil }
-        for suffix in ["K", "M"] where v.hasSuffix(suffix) {
-            let digits = String(v.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-            guard let n = Double(digits), n > 0 else { return nil }
-            return n * (suffix == "K" ? 1024.0 : 1024.0 * 1024.0)
-        }
-        guard let n = Double(v), n > 0 else { return nil }
-        return n
-    }
-
-    /// ctx-size 未显式设置时用于估算的 token 数。
-    /// 取一个偏大的值：估高了只是多弹一次警告（可接受），估低了会漏掉真正危险的
-    /// 内存超配（不可接受）。256K 也是用户实机配置的取值量级。
-    static let kAssumedCtxTokens: Double = 256 * 1024
-
-    /// KV cache 估算系数：每 token 约 64 KB。
-    ///
-    /// 依据（主理人实测标定）：27B 混合注意力模型在 256K ctx 下总驻留 ≈52 GB，
-    /// 包体积 ≈33 GB，差值 ≈19 GB；256K × 64 KB = 16 GB，与实测同量级。
-    /// KV 的真实系数取决于层数/头维度/量化档位，模型之间差异很大 —— 但本功能是
-    /// warning-only，**取一个偏保守（宁可高估）的常数即可**，不值得为此加载模型实测。
-    static let kKVBytesPerToken: Double = 64 * 1024
-
-    /// mfluxible 峰值常量表（GiB），主理人实测峰值。
-    /// base 与 turbo 的权重规模不同：turbo 是蒸馏加速版，驻留更小。
-    static let kMfluxPeakGiB: Double = 34
-    static let kMfluxTurboPeakGiB: Double = 27
-
-    /// sd.cpp 三件套测不到时的保守峰值（GiB）。
-    ///
-    /// 标定来源（本机实测，`ls -l` 逐个量的字节数，2026-12-10）：
-    ///   扩散模型 qwen-image-2.1-UC-Q5_K_M.gguf   5,221,284,640
-    ///   VAE      qwen_image_2.1_vae_bf16.safetensors   675,509,688
-    ///   encoder  qwen3vl_8b_int8_convrot.safetensors 9,350,798,360
-    ///   合计                                    15,247,592,688 B = 14.20 GiB
-    /// 向上取整到 15 GiB。只用于「路径空 / 文件被移动」的 fail-open 场合 ——
-    /// 正常路径下走三件套实测求和，比这个更准。
-    /// 注意：sd.cpp **没有 KV cache**（扩散模型逐 step 出图，不维护上下文缓存），
-    /// 所以峰值就是权重总量，套 LLM 的 KV 估算毫无意义。
-    static let kAssumedSdCppPeakGiB: Double = 15
-
-    /// 模型 key 是否为 turbo 档（按名字判断，mfluxible 没有查询接口）
-    static func isTurboModel(_ key: String) -> Bool {
-        key.lowercased().contains("turbo")
-    }
-
-    /// **即将启动**的那个引擎的预估峰值驻留（GiB）。
-    ///
-    /// 关键简化：**只估这一个**。已经在跑的引擎不需要估 —— 它的实际占用已经反映在
-    /// `availableBytes()` 里了（可用内存就是扣掉它之后的余量）。少估一个引擎，
-    /// 误差直接减半，而且不会低估。
-    ///
-    /// **不读任何全局量**（activeEngine / activeModelDirOverride 都不读），只从传入的
-    /// slot 与 cfg 取值：预检会在「切换全局上下文」的窗口**之外**调用（它可能阻塞等
-    /// 用户点弹窗，期间主线程也在读写那些全局量），所以这里必须与全局量无关，
-    /// 否则会把另一个页签的模型目录算进来。
-    static func estimatePeakGiB(_ s: EngineSlot, _ cfg: Config) -> Double {
-        let giB = 1_073_741_824.0
-        if s.engine == .mfluxible {
-            return isTurboModel(cfg.mfluxible.model) ? kMfluxTurboPeakGiB : kMfluxPeakGiB
-        }
-        if s.engine == .mlx {
-            // 包体积 + KV 估算。路径按 slot 自己的 modelDirOverride 推，与
-            // MLXConfig.resolvedModelPath 同一规则（绝对路径优先，否则落到 mlx 模型库），
-            // 但不走那个属性 —— 它内部读全局 mlxModelsDir。
-            let dir: URL
-            if !s.modelDirOverride.isEmpty {
-                dir = URL(fileURLWithPath: s.modelDirOverride)
-            } else {
-                dir = homeURL().appendingPathComponent(".mlx-serve/models")
-            }
-            let model = cfg.mlx.model
-            let packPath: String
-            if model.isEmpty {
-                packPath = ""
-            } else if model.hasPrefix("/") {
-                packPath = model
-            } else {
-                let p = dir.appendingPathComponent(model).path
-                packPath = FileManager.default.fileExists(atPath: p) ? p : ""
-            }
-            let diskGiB = folderBytes(packPath) / giB
-            let ctx = ctxTokens(cfg.mlx.ctxSize) ?? kAssumedCtxTokens
-            let kvGiB = ctx * kKVBytesPerToken / giB
-            return diskGiB + kvGiB
-        }
-        if s.engine == .sdcpp {
-            // sd.cpp 一次只加载一套权重，且**没有 KV cache**：峰值 = 三件套实体的总量。
-            // 三件套都是磁盘上可测的单个文件（不是目录，所以不能用 folderBytes）。
-            //
-            // 扩散模型路径取 slot 自己的 modelDirOverride —— EngineSlot 在 slot()
-            // 的 image 分支里明确把 cfg.sdcpp.modelPath 放进这个字段（见那段注释），
-            // 不读任何全局量（本函数顶部的纪律：预检可能阻塞等弹窗）。
-            let diffusion = fileBytes(s.modelDirOverride)
-            let vae  = fileBytes(cfg.sdcpp.vaePath)
-            let llm  = fileBytes(cfg.sdcpp.llmPath)
-            let total = diffusion + vae + llm
-            // 测不到（路径空 / 文件被移走）时退回保守常量，**不要返回 0** ——
-            // 返回 0 等于静默放过预检，正是本分支要消灭的失效形态。
-            return total > 0 ? total / giB : kAssumedSdCppPeakGiB
-        }
-        // Splash 没有本地包体积可测（权重按需加载到 HF 缓存，路径不由本 App 决定），
-        // 用与 mlx 同口径的 KV 估算兜底。宁可高估：漏掉警告的代价远大于多弹一次窗。
-        // Splash 的上下文字段是 maxContext（默认 "auto" = 交给引擎决定）。
-        let ctx = ctxTokens(cfg.maxContext == "auto" ? "" : cfg.maxContext) ?? kAssumedCtxTokens
-        return ctx * kKVBytesPerToken / giB
-    }
-
-    // MARK: 纯判定（单测入口）
-
-    /// 预检结论。
-    enum Decision {
-        /// 余量充足（或读不到可用内存），不弹窗
-        case ok
-        /// 余量不足，弹警告但不阻止。携带用于文案的数字。
-        case warn(availableGiB: Double, estimatedGiB: Double, headroomGiB: Double)
-    }
-
-    /// 余量判定 —— **纯函数**，所有输入由调用方给，便于单测（不碰系统调用、不读配置）。
-    ///
-    /// `availableGiB` 传 nil 表示"读不到"，此时返回 .ok 而不是 .warn：
-    /// 拿不到数据就弹窗，等于用一个假数字吓用户，比不弹更糟。
-    static func decide(availableGiB: Double?, estimatedGiB: Double,
-                       thresholdGiB: Double = kThresholdGiB) -> Decision {
-        guard let avail = availableGiB else { return .ok }
-        let headroom = avail - estimatedGiB
-        return headroom < thresholdGiB
-            ? .warn(availableGiB: avail, estimatedGiB: estimatedGiB, headroomGiB: headroom)
-            : .ok
-    }
-
-    /// 决定是否给 mlx 注入 `--os-reserve-gib`，以及注入什么。
-    ///
-    /// **纯函数**，三个输入全部由调用方传入 —— 这样三分支可以脱离真实进程/真实
-    /// 配置直接单测（见验收：用户显式设值不注入 / 没设+对侧 running 注入 / 没设+
-    /// 对侧没 running 不注入）。
-    ///
-    /// 为什么注入点在这里（argv 层）而不是 `MLXConfig.serveArguments`：
-    /// 注入条件是「另一个 slot 是否在跑」，那是**跨 slot 的运行期状态**；
-    /// `MLXConfig` 是纯配置结构体，拿不到 Service 的运行状态，硬塞进去只能靠读全局量
-    /// 间接推断，既脆又破坏了它的值语义。放在 `Service.start` 拼 argv 的地方，
-    /// 另一个 slot 的真实状态就在手边，且 `serveArguments` 三处指纹得以**完全冻结**
-    /// （那是连续多轮的回归基准）。
-    static func osReserveArgs(engine: Engine,
-                              userSetReserveGiB: String,
-                              flagAvailable: Bool,
-                              peerOccupied: Bool) -> [String] {
-        // 只有 mlx 有这个旋钮；mfluxible/splash 传进去会让进程启动失败
-        guard engine == .mlx else { return [] }
-        // 用户显式设过值 → serveArguments 已经发过该 flag，这里绝不覆盖。
-        // 尊重用户配置优先于自动策略（用户可能刻意设 0 关掉保留）。
-        guard userSetReserveGiB.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-        // 引擎不认识这个 flag 时注入 = 启动直接失败，宁可不注入退回引擎默认
-        // （引擎默认是 1/8 RAM、封顶 8 GB）。
-        guard flagAvailable else { return [] }
-        // 单引擎运行时不注入：引擎默认的 1/8 RAM 封顶已经够用，多留 20 GB 只会
-        // 白白压缩它自己的 KV/权重预算。
-        guard peerOccupied else { return [] }
-        return ["--os-reserve-gib", kAutoOsReserveGiB]
-    }
-
-    /// 警告文案。数字标"预估"，并给出用户可执行的下一步（而不是只说"内存不够"）。
-    static func warningText(slot: EngineSlot, engineName: String, modelName: String,
-                            availableGiB: Double, estimatedGiB: Double,
-                            headroomGiB: Double, peerName: String) -> String {
-        let fmt = { (v: Double) in String(format: "%.1f", v) }
-        return """
-        启动第二个引擎前请注意内存余量：
-
-        当前可用        \(fmt(availableGiB)) GB
-        \(engineName) 预估峰值  \(fmt(estimatedGiB)) GB（估算，非实测）
-        预计剩余        \(fmt(headroomGiB)) GB
-
-        已低于 \(Int(kThresholdGiB)) GB 的安全余量，同时跑 \(peerName) 与本引擎可能触发 swap，\
-        推理速度会显著下降。
-
-        模型：\(modelName)
-
-        这只是提醒、不是硬性拦截：选「仍然启动」即可照常启动。若想降低风险：
-        · 先停掉 \(peerName) 再启动本引擎
-        · 调小 Context（KV cache 与上下文长度成正比）
-        · 换用量化更激进的模型包
-        """
-    }
-
-    /// 预检编排：采样 → 判定 → 需要时回主线程弹窗。
-    ///
-    /// **必须在后台队列调用**（folderBytes 要遍历几十上百 GB 的模型目录，是慢 I/O），
-    /// 弹窗部分自行派发回主线程（NSAlert 不能在工作队列上 runModal）。
-    /// 返回 true 表示可以继续启动，false 表示用户选择了取消。
-    ///
-    /// `peerOccupied`：另一个 slot 是否已在运行**或即将运行**。单引擎启动时为 false，
-    /// 预检整个跳过（不弹窗、也不注入 os-reserve-gib）。
-    /// GUI 下的预检决策：余量够就直接放行，不够就弹 NSAlert 让用户选「仍然启动 / 取消」。
-    ///
-    /// 所有数值（availableGiB / estimatedGiB / headroomGiB）由调用方算好传入 ——
-    /// 本函数只负责"判定 + 弹窗"，**不写日志**：日志行由 Service.start 在引擎日志
-    /// 截断之后统一落盘，否则会被抹掉（见 Service.runMemoryPrecheck）。
-    ///
-    /// 返回 true = 继续启动，false = 用户取消。
-    static func decideProceed(cfg: Config, slot: EngineSlot, peerName: String,
-                              availableGiB: Double, estimatedGiB: Double,
-                              headroomGiB: Double) -> Bool {
-        switch decide(availableGiB: availableGiB, estimatedGiB: estimatedGiB) {
-        case .ok:
-            return true
-        case .warn:
-            // 主线程调用会死锁：下面要等主线程弹窗，而信号量把调用方阻塞住了。
-            // 直接放行（不弹窗）—— 宁可少一次警告，也不能把 App 卡死。
-            if Thread.isMainThread { return true }
-            let text = warningText(slot: slot, engineName: slot.engine.displayName,
-                                   modelName: slot.model(in: cfg),
-                                   availableGiB: availableGiB, estimatedGiB: estimatedGiB,
-                                   headroomGiB: headroomGiB, peerName: peerName)
-            // NSAlert 必须在主线程；用信号量等用户选择，期间占住的是启动那一个
-            // 后台队列，不影响菜单栏轮询（那在主线程且只读缓存）。
-            var proceed = true
-            let sem = DispatchSemaphore(value: 0)
-            DispatchQueue.main.async {
-                let a = NSAlert()
-                a.messageText = "内存余量偏低（预估）"
-                a.informativeText = text
-                a.alertStyle = .warning
-                a.addButton(withTitle: "仍然启动")
-                a.addButton(withTitle: "取消")
-                NSApp.activate(ignoringOtherApps: true)
-                proceed = (a.runModal() == .alertFirstButtonReturn)
-                sem.signal()
-            }
-            sem.wait()
-            return proceed
-        }
     }
 }
 
@@ -6266,11 +4434,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 两个页签各自的运行期状态。**双引擎并行的核心状态容器** ——
     /// 菜单可用性、状态行、KPI 全部从这里按页签取，不再读单份全局状态。
     var tabState: [Tab: TabState] = [.chat: TabState(), .image: TabState()]
-    /// 模型清单缓存（见 installedModels）。缓存**带分区的条目**：mlx 的图像/文本分组
-    /// 只能来自同一次 `mlx-serve list`，若只缓存名字就得再跑一次进程（或丢掉分组信息）。
+    /// 模型清单缓存（见 installedModels）。
     /// **按引擎分键**：双页签下一次 `buildMenu()` 要构建 Chat 与 Image 两份清单，
     /// 单份缓存会被来回冲掉、每次重建都重 spawn 探测进程。
-    private var modelListCache: [Engine: (at: Date, list: [ModelEntry])] = [:]
+    private var modelListCache: [Engine: (at: Date, list: [String])] = [:]
     var timer: Timer?
 
     // MARK: 按页签取状态
@@ -6362,10 +4529,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 某个 Settings 参数属于哪个页签。
     ///
     /// 判据是**tag 区间**，而且是现成的：`pickValue` 本来就按 tag 精确分发到
-    /// `cfg.mfluxible.*` 或 `cfg.mlx.*`/splash 平铺字段，所以 tag 已经唯一决定了归属，
+    /// `cfg.mfluxible.*` 或 splash 平铺字段，所以 tag 已经唯一决定了归属，
     /// 不需要再往菜单项上盖一层页签标记（那会与 model 项复用 `representedObject` 冲突）。
-    /// mfluxible 专属 tag 恰好是连续的 105…112（kTagMfluxModel…kTagMfluxWiredLimit）；
-    /// 113/114/115 虽名字带 Mlx，却是 **mlx 引擎**的图像分区参数，属 Chat 页签。
     func tabForTag(_ tag: Int) -> Tab {
         // mfluxible 专属 tag 恰好是连续的 105…112（kTagMfluxModel…kTagMfluxWiredLimit）；
         // sd.cpp 是连续的 141…160（kTagSdCppPort…kTagSdCppVaeTiling），
@@ -6440,6 +4605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var lastBusyAt = Date.distantPast
     /// 上一次写进按钮标题的文字，用来跳过无变化的重复写入
     private var lastButtonText = ""
+    /// 上一次收割僵尸的时刻。引擎自行崩溃时没有 stop() 参与，靠 tick 兜底回收 ——
+    /// 30 秒一次就够（僵尸只占 pid 槽位、不占内存），见 Service.reapAllChildren。
+    private var lastReapAt = Date.distantPast
 
     /// 定时器每秒调一次，但**不是每次都真去请求**：
     /// 引擎忙（正在生成）时保持 1 秒高频；空闲时降到 5 秒一次。
@@ -6463,6 +4631,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         MfluxibleModels.tick()
         // 展开中的菜单要实时反映新温度，不能等 refresh()（空闲时 5 秒一次）
         updateThermalMenuItem()
+        // 收割僵尸：引擎崩溃退出的路径没有 stop() 参与，只有这里兜。
+        // 30 秒一次足够 —— 僵尸只占一个 pid 槽位、不占内存，不是需要秒级响应的东西，
+        // 而 waitpid 是纯系统调用（微秒级），调再勤也不至于有成本。
+        if now.timeIntervalSince(lastReapAt) >= 30.0 {
+            lastReapAt = now
+            Service.reapAllChildren()
+        }
         // 空闲轮询从 5 秒收紧到 1 秒（与 tick 同频）。
         // 根因：Splash 推理全在 GPU 上，生成期间进程 CPU 几乎不涨（实测 0.1%），
         // 所以 engineBusy 的 CPU 快路径对它失效，忙判定只能依赖缓存里的 reqRunning；
@@ -6492,28 +4667,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return busy
     }
 
-    /// 「这一侧正在产出」的判定：有在飞请求，**或**刚拿到 2 秒内的新速率。
-    ///
-    /// 后一条对 vMLX 是必需的：它的 GPU 在算时进程 CPU 只有 0.02 核
-    /// （实测 1500 token / 14.9s 生成期间 6 次采样全部 0.02，用的是与
-    /// `cpuNanos(of:)` 同一系统调用），远低于 0.25 的 CPU 阈值；而 `reqRunning`
-    /// 只在轮询恰好撞上生成时才为 1。若短请求整个落在两次轮询之间，
-    /// `lastBusyAt` 永不更新 → 菜单栏 `recentlyBusy` 为 false → 即使 tps 有值
-    /// 也不显示，等于回到「vmlx 看不到速度」的原始症状。
-    ///
-    /// 阈值 2 秒与 `Status.tpsStaleSeconds` 的语义、菜单栏 `recentlyBusy`
-    /// （见 applyStatusButton）以及 `Service.kMLXRateMaxAge` 三者对齐。
-    /// 这里写字面量而不是引用 `kMLXRateMaxAge`：那个常量是 `Service` 内的
-    /// `private static`，AppDelegate 访问不到；而 `recentlyBusy` 本来就是并列的
-    /// 字面量 2.0，改动时请三处一起看。
+    /// 「这一侧正在产出」的判定：有在飞请求。
     private func statusBusy(_ st: Status) -> Bool {
-        if st.reqRunning > 0 { return true }
-        // tpsStaleSeconds >= 0 表示这是「上次实测值」而非本窗口新鲜值；
-        // 只要它还在 2 秒窗口内，就说明刚刚确实有产出。
-        // Splash 的 tpsStaleSeconds 恒为 -1（它的值不会归零、也不需要标年龄），
-        // 所以 `>= 0` 不成立 → 对 Splash 行为完全不变。
-        // MLX 分支会设 stale，因此也会被判忙 —— 有意为之：它本就该被更快轮询。
-        return st.tps > 0 && st.tpsStaleSeconds >= 0 && st.tpsStaleSeconds <= 2.0
+        return st.reqRunning > 0
     }
 
     /// 单个 slot 的忙判定。CPU 基线按页签各存一份（两个进程的 CPU 时间互不相干）。
@@ -6645,7 +4801,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 let detail: String
                 switch slotFor(tab).engine {
                 case .mfluxible, .sdcpp:  detail = "stopping…"
-                case .splash, .mlx, .vmlx: detail = "stopping… flushing SSD cache"
+                case .splash: detail = "stopping… flushing SSD cache"
                 }
                 menu.addItem(disabled("⏳ \(label): \(detail)"))
             }
@@ -6686,10 +4842,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return menu
     }
 
-    /// `Chat ▸` 子菜单：引擎选择（仅 Splash / MLX Serve）+ 模型 + 启停 + Settings + Open。
+    /// `Chat ▸` 子菜单：引擎选择 + 模型 + 启停 + Settings + Open。
     ///
     /// 整段在 `withTab(.chat)` 里构建：这样 `engineItems()`、`modelItems()`、
-    /// `currentModel`、`splashSettingsItems()`/`mlxSettingsItems()`、`baseURL`、
+    /// `currentModel`、`splashSettingsItems()`、`baseURL`、
     /// `engineModelsDir` 等既有函数读到的全局量都指向 Chat，无需逐个参数化。
     private func buildChatSubmenu() -> NSMenuItem {
         let items = withTab(.chat) { () -> [NSMenuItem] in
@@ -6697,10 +4853,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let snap = self.snapshot(for: .chat)
             var out: [NSMenuItem] = []
 
-            // 引擎：只列 Chat 侧合法的 Splash / MLX Serve。
+            // 引擎：只列 Chat 侧合法的 Splash。
             // mfluxible 归 Image 页签独占，在这里出现会是个永远起不来的选项
-            // （chatEngine 不接受 .mfluxible，slot() 只会把它兜底成 mlx）。
-            out.append(submenuItem("Engine  ·  \(cfg.chatEngine == .mfluxible ? Engine.mlx.displayName : cfg.chatEngine.displayName)",
+            // （chatEngine 不接受 .mfluxible，slot() 只会把它兜底成 splash）。
+            out.append(submenuItem("Engine  ·  \(cfg.chatEngine.displayName)",
                                    items: engineItems()))
             out.append(submenuItem("Model  ·  \(modelShortName())", items: modelItems(tab: .chat)))
 
@@ -6719,10 +4875,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 }
                 switch cfg.chatEngine {
                 case .splash:    settingsItems += splashSettingsItems()
-                case .mlx:       settingsItems += mlxSettingsItems()
-                case .mfluxible: settingsItems += mlxSettingsItems()   // 兜底：Chat 不会是图像引擎
-                case .vmlx:      settingsItems += vmlxSettingsItems()
-                case .sdcpp:     settingsItems += mlxSettingsItems()   // 兜底：Chat 不会是图像引擎
+                // 兜底：Chat 侧不会是图像引擎，真出现非法值也按 splash 那套渲染
+                case .mfluxible, .sdcpp: settingsItems += splashSettingsItems()
                 }
                 out.append(submenuItem("Settings", items: settingsItems))
             }
@@ -6947,8 +5101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let st = status(of: tab)
         if isStopping(tab) {
             switch s.engine {
-            case .mfluxible, .sdcpp:   return "stopping…"
-            case .splash, .mlx, .vmlx: return "stopping (flushing SSD cache…)"
+            case .mfluxible, .sdcpp: return "stopping…"
+            case .splash:            return "stopping (flushing SSD cache…)"
             }
         }
         if Service.paused(s) { return "paused (frozen, memory still held)" }
@@ -6968,9 +5122,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             // /health 不可达。文案必须说清"在加载、要等几分钟"，而不是套用 LLM 的秒级预期。
             // sd.cpp 是 C++ 同步加载实体权重文件，没有下载/量化步骤，但确实在加载权重。
             switch s.engine {
-            case .mfluxible:           return "starting (loading model, may take minutes)"
-            case .sdcpp:               return "starting (loading weights…)"
-            case .splash, .mlx, .vmlx: return "starting (waiting for model)"
+            case .mfluxible: return "starting (loading model, may take minutes)"
+            case .sdcpp:     return "starting (loading weights…)"
+            case .splash:    return "starting (waiting for model)"
             }
         }
         return "stopped"
@@ -6999,7 +5153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return it
     }
 
-    /// 单个页签的状态行：`● Chat running (managed)  MLX Serve 26.11.3`。
+    /// 单个页签的状态行：`● Chat running (managed)  Splash 1.8.0`。
     ///
     /// 两行并列（Chat 一行、Image 一行），各自带色点与各自的引擎/版本 ——
     /// 这样不用展开子菜单就能同时看到两侧，正是并列式菜单的价值所在。
@@ -7069,7 +5223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func modelShortName() -> String {
         // **必须用按引擎分发的 currentModel**。
-        // 原来固定读 cfg.model（Splash 的字段）—— 于是切成 MLX 后，
+        // 原来固定读 cfg.model（Splash 的字段）—— 于是换成图像引擎后，
         // 菜单栏标题、信息栏、Model 子菜单标题全都还显示 Splash 的模型名
         // （配置和勾号是对的，只有显示不会变），用户看到就是"换了模型但名字没变"。
         let full = currentModel
@@ -7091,7 +5245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if cfg.showModelName { text += " " + modelShortName() }
         // 统一规则：只在"引擎忙 + 结束后 2 秒"内显示速度。
         // 不能只看 st.tps > 0 —— Splash 的 /status 报的是它自己的平滑值、**永不归零**，
-        // 那样速度会常驻菜单栏（MLX 侧有 2 秒保留期兜着，所以只有 Splash 会露出这个问题）。
+        // 那样速度会常驻菜单栏。
         let recentlyBusy = Date().timeIntervalSince(lastBusyAt) <= 2.0
         if cfg.showSpeed, st.tps > 0, recentlyBusy {
             // 有模型名时用 ｜ 隔开，否则两者会连成一片看不出边界
@@ -7182,7 +5336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
 
         // 门二：模型包里有没有这个部件 / 属不属于这个分区（按当前引擎取包路径 ——
-        // Splash 的 --disable-ane 也走这道门，不能再写死 mlx 侧路径）
+        // Splash 的 --disable-ane 也走这道门，不能再写死某一条路径）
         if !cap.isEmpty {
             let caps = modelCaps(currentModelPackPath)
             if let missing = cap.first(where: { !$0.present(in: caps) }) {
@@ -7198,43 +5352,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return submenuItem(title, items: items)
     }
 
-    /// 参数对**模型包自带部件**的依赖。和 `kMlxGatedParams`（引擎能力）是两条独立门控。
-    ///
-    /// `.chatOnly` / `.imageOnly` 是**模型分区**门（不是部件门）：mlx-serve 同一个引擎
-    /// 既服务文本 LLM 也服务图像扩散包，但两类的可用参数集合几乎不重叠 ——
-    /// --ctx-size / 前缀缓存 / MTP / 思考预算都是解码器专属，对图像 DiT 毫无意义
-    /// （而且会白占十几 GB 内存）；反过来 --ane-image / --w8a8 只作用于媒体 DiT。
-    /// 两道门与 serveArguments 的拼装分支**同源**（都读 ModelCaps.isImage），
-    /// 保证"菜单置灰的项绝不会被拼进命令行"这条既有纪律不被破坏。
+    /// 参数对**模型包自带部件**的依赖。和引擎能力门（`flagAvailable`）是两条独立门控。
     enum ModelCapGate {
-        case mtp, vision, denseFfn, chatOnly, imageOnly
+        case denseFfn
         func present(in caps: ModelCaps) -> Bool {
-            switch self {
-            case .mtp:       return caps.mtp
-            case .vision:    return caps.vision
-            case .denseFfn:  return caps.denseFfn
-            case .chatOnly:  return !caps.isImage      // 文本模型才可用的参数
-            case .imageOnly: return caps.isImage       // 图像模型才可用的参数
-            }
+            return caps.denseFfn
         }
         var missingReason: String {
-            switch self {
-            case .mtp:      return "Model pack ships no MTP head (no mtp/ sidecar, no *.mtp.* tensors)"
-            case .vision:   return "Model pack ships no vision tower"
-            case .denseFfn: return "MoE pack detected — ANE FFN split only applies to dense models (needs dense_ffn)"
-            case .chatOnly: return "Image model selected — this text-generation option does not apply (it would only waste memory)"
-            case .imageOnly: return "Chat/completion model selected — this option only applies to image (media DiT) models"
-            }
+            return "MoE pack detected — ANE FFN split only applies to dense models (needs dense_ffn)"
         }
         var presentNote: String {
-            switch self {
-            case .mtp:      return "Model pack: MTP head detected"
-            case .vision:   return "Model pack: vision tower detected"
             // 措辞兼容 fail-open：探不到包时也算"未发现 MoE 证据"，不谎称已确认 dense
-            case .denseFfn: return "ANE split applies to dense models (no MoE experts detected)"
-            case .chatOnly: return "Model pack: text generation partition (chat/completion)"
-            case .imageOnly: return "Model pack: image partition (media DiT)"
-            }
+            return "ANE split applies to dense models (no MoE experts detected)"
         }
     }
 
@@ -7267,11 +5396,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return String(format: "image engine · %@%@ · memory %.1f GB",
                           st.imageModelName, q, st.residentGB)
         }
-        if activeEngine == .mlx {
-            guard st.metricsAvailable else { return "⏳ no metrics yet — model still loading?" }
-            return String(format: "%@ · GPU %.0f%% · memory %.1f GB",
-                          mlxSpeedLabel(), st.gpuPct, st.residentGB)
-        }
         // sd.cpp 没有 tok/s 也没有 /health 的 model_loaded 字段：它一次只加载一套权重，
         // 起来即就绪。所以这里报"加载了什么 + 当前采样档 + 内存"，比套一个
         // 无意义的 tok/s 更能说明状态。
@@ -7292,8 +5416,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return String(format: "sd.cpp · %@ · %@ · cfg %@ · memory %.1f GB",
                           name, preset, cfg.sdcpp.cfgScale, st.residentGB)
         }
-        // accept < 0 是 vmlx 分支的「无投机解码」哨兵（batched 模式下 speculative 恒 null），
-        // 此时整段省略而不是打一个假的 0.0%。Splash / mlx / mfluxible 永远 >= 0，
+        // accept < 0 是「无投机解码」哨兵，此时整段省略而不是打一个假的 0.0%。
+        // 现有引擎永远 >= 0，
         // 走的仍是下面那条原样的格式串，行为不变。
         if st.accept < 0 {
             return String(format: "%.1f tok/s · memory %.1f GB", st.tps, st.residentGB)
@@ -7315,18 +5439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return "\(activeTab.displayName): \(t)"
     }
 
-    /// TTFT 行；MLX 侧没有上下文上限，改报并发队列。无可显示内容时返回 nil。
+    /// TTFT 行。无可显示内容时返回 nil。
     /// 图像引擎没有 TTFT/队列语义，整行不显示。
     private func ttftLineText() -> String? {
         if activeEngine == .mfluxible { return nil }
         if activeEngine == .sdcpp { return nil }   // 图像引擎同立场：无 TTFT / 队列语义
-        if activeEngine == .mlx {
-            guard st.metricsAvailable else { return nil }
-            var tail = ""
-            if st.reqRunning > 0 { tail += " · \(st.reqRunning) running" }
-            if st.reqWaiting > 0 { tail += " · \(st.reqWaiting) waiting" }
-            return String(format: "TTFT avg %.0f ms%@", st.ttftP50, tail)
-        }
         return String(format: "TTFT %.0f ms · limit %dK", st.ttftP50, st.maxContext / 1024)
     }
 
@@ -7363,19 +5480,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    /// mlx-serve 的速率文案。
-    /// 它的计数是累计量、只能靠窗口差值算速率，而生成往往是突发的 ——
-    /// 实测 900 token 只占 1 个 5 秒窗口。所以窗口没撞上时给出**上次实测值 + 年龄**，
-    /// 而不是显示一个等于"这一格恰好没生成"的 0；真空闲了才写 idle。
-    private func mlxSpeedLabel() -> String {
-        guard st.tps > 0 else { return "idle" }
-        if st.tpsStaleSeconds < 0 { return String(format: "%.1f tok/s", st.tps) }
-        return String(format: "%.1f tok/s (%ds ago)", st.tps, Int(st.tpsStaleSeconds))
-    }
-
     /// 当前引擎选中模型包的磁盘路径（模型部件探测用）。
     /// splash 侧优先取 `serveModelDir`（= 引擎的 `--model-dir`，权威来源），没配才退回
-    /// `<splashModelsDir>/<org>/<repo>` 拼接；mlx 侧走 resolvedModelPath。
+    /// `<splashModelsDir>/<org>/<repo>` 拼接。
     /// 探不到时 modelCaps 按 fail-open 处理。
     private var currentModelPackPath: String {
         switch activeEngine {
@@ -7391,14 +5498,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if !cfg.serveModelDir.isEmpty { return cfg.serveModelDir }
             // 没配 serveModelDir（走 Hub / App 托管包）时才退回发现目录拼接
             return engineModelsDir.appendingPathComponent(cfg.model).path
-        case .mlx:    return cfg.mlx.resolvedModelPath
         // 图像引擎没有本地模型包路径（按需下载到 HF 缓存）；返回空串 → modelCaps fail-open，
         // 且 mfluxible 菜单本来就不走模型部件门控
         case .mfluxible: return ""
-        // vMLX 同理：模型在 HF 缓存，v1 不做快照路径解析（fail-open，modelCaps 按文本模型处理）
-        case .vmlx: return ""
         // sd.cpp 有实体的本地模型文件路径 —— 就是 cfg.sdcpp.modelPath 本身，
-        // 与 splash（包目录）和 mlx（快照目录）同为"真实路径"，modelCaps 可正常探测
+        // 与 splash（包目录）同为"真实路径"，modelCaps 可正常探测
         case .sdcpp: return cfg.sdcpp.modelPath
         }
     }
@@ -7407,9 +5511,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var currentModel: String {
         switch activeEngine {
         case .splash:    return cfg.model
-        case .mlx:       return cfg.mlx.model
         case .mfluxible: return cfg.mfluxible.model
-        case .vmlx:      return cfg.vmlx.model
         // sd.cpp 的"模型"就是扩散模型文件名（与 EngineSlot.model(in:) 同一口径）
         case .sdcpp:     return cfg.sdcpp.modelPath.isEmpty
                                 ? ""
@@ -7427,9 +5529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let applied = cfg.selectModel(m)
             print("[Splash-MLX] [Chat] model -> \(m)"
                   + (applied ? " (profile applied)" : " (no profile: local paths cleared)"))
-        case .mlx:       cfg.mlx.model = m
         case .mfluxible: cfg.mfluxible.model = m
-        case .vmlx:      cfg.vmlx.model = m
         case .sdcpp:
             // sd.cpp 的"换模型"= 换 .gguf 路径。菜单里传进来的是文件名，
             // 这里解析成同目录下的绝对路径（模型与 VAE/LLM 同在 Kasugai 全家桶目录）。
@@ -7444,14 +5544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         invalidateModelCapsCache()   // 换了模型包，MTP/视觉探测结果必须重算
     }
 
-    /// 主菜单 Model 子菜单的条目。
-    ///
-    /// **mlx 按分区分组**：同一个引擎既服务文本模型又服务图像模型，混在一列里
-    /// 用户无法分辨哪个能用（两者的参数集合几乎不重叠，选错分区连服务都起不来）。
-    /// 分组用 sectionHeader 做出视觉层级，与 Settings 里的分组同一套手法。
-    ///
-    /// splash / mfluxible **不分组**：它们各自只服务一种模型（splash 只跑文本，
-    /// mfluxible 只跑图像），加分组标题只是白占一行、还会改动既有菜单布局。
+    /// 主菜单 Model 子菜单的条目。所有引擎都只服务单一分区，不分组。
     ///
     /// - Parameter tab: 这份条目归属的页签。**必须显式传入**，不能从 `activeEngine`
     ///   反推：页签归属是编译期已知的事实，而「图像引擎」不止一个
@@ -7459,8 +5552,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     ///   误判成 Chat —— 于是 Image ▸ Model 的条目挂上 `pickChatModel`，
     ///   点一下就写脏 `cfg.model`（详见 pickModelIn / setCurrentModel）。
     private func modelItems(tab: Tab) -> [NSMenuItem] {
-        // .other（embedding/vision/audio/text）不进任何一组：两个 LLM 引擎都服务不了它们，
-        // 列出来等于让用户选到一个起不来的服务（与上一版 TYPE 白名单同一立场）。
         let entries = installedModels()
 
         // selector 随页签固定到同一侧。判据与 lifecycleItems / openSubmenu 同款
@@ -7470,43 +5561,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let pickSel = isChat ? #selector(pickChatModel(_:)) : #selector(pickImageModel(_:))
         let customSel = isChat ? #selector(pickChatCustomModel) : #selector(pickImageCustomModel)
 
-        // badge 只对 mlx 生效：它才是「org/repo 包目录 + 根 config.json」这套布局，
-        // splash / mfluxible 的清单分别是 owner/repo 与引擎模型 key，判据不适用。
-        // 空串（判不出来）时 title 就是纯名字，不留尾随分隔符。
-        let badge: (String) -> String = { name in
-            guard activeEngine == .mlx else { return "" }
-            let b = packBadge(mlxPackageDir(name))
-            return b.isEmpty ? "" : "  —  \(b)"
-        }
-
-        func modelItem(_ name: String) -> NSMenuItem {
-            // ⚠️ representedObject 与 state 比对都必须用**纯模型名**：
-            // pickModel 把 representedObject 直接喂给 setCurrentModel，混进 badge 会切到
-            // 一个不存在的模型；state 混进 badge 则勾选态永远比不上 currentModel。
-            // badge 只进 title（纯展示）。
-            let it = NSMenuItem(title: name + badge(name),
-                                action: pickSel, keyEquivalent: "")
+        var items: [NSMenuItem] = entries.map { name in
+            let it = NSMenuItem(title: name, action: pickSel, keyEquivalent: "")
             it.target = self
             it.representedObject = name
             it.state = (name == currentModel) ? .on : .off
             return it
-        }
-
-        var items: [NSMenuItem] = []
-        if activeEngine == .mlx {
-            let chat  = entries.filter { $0.kind == .chat  }.map { $0.name }
-            let image = entries.filter { $0.kind == .image }.map { $0.name }
-            // 空组**整组不显示**（含标题行）：留一个灰色 "(none)" 只会让人误以为
-            // 是菜单坏了或者模型被吞了；两组都空时下面那条 "(no downloaded models)"
-            // 已经把话说清楚。
-            if !chat.isEmpty {
-                items += section("Chat models", first: true, chat.map(modelItem))
-            }
-            if !image.isEmpty {
-                items += section("Image models", first: chat.isEmpty, image.map(modelItem))
-            }
-        } else {
-            items = entries.map { modelItem($0.name) }
         }
 
         // 本机一个模型都没下载时给一条禁用信息行（disabled() 自带 kInfoTag，与文件里
@@ -7516,10 +5576,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         items.append(.separator())
         let label: String
         switch activeEngine {
-        case .mlx:       label = "Custom model (org/repo or path)…"
         case .splash:    label = "Custom owner/repo…"
         case .mfluxible: label = "Custom model key…"
-        case .vmlx:      label = "Custom model (org/repo or path)…"
         case .sdcpp:     label = "Custom diffusion model (.gguf path)…"
         }
         let custom = NSMenuItem(title: label, action: customSel, keyEquivalent: "")
@@ -7527,7 +5585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         items.append(custom)
         // P1（可选）：把当前这组参数存成「当前模型的参数档」。
         // 只在 splash 出现 —— 只有它存在 `--model` 与 `--model-dir` 的强绑定关系
-        // （见 ModelProfile 的说明），mlx / mfluxible 没有这个语义，列出来会误导。
+        // （见 ModelProfile 的说明），splash / mfluxible 没有这个语义，列出来会误导。
         // 这是隐藏字段 `profiles` 的**唯一显式入口**，不引入任何额外状态。
         if activeEngine == .splash {
             items.append(.separator())
@@ -7677,7 +5735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                           ("minimal", "minimal"), ("low", "low"),
                           ("medium", "medium"), ("high", "high")],
                 customLabel: "Custom… (xhigh / max)", tag: kTagReasoningEffort)),
-            // 1.3.2 新增，与 mlx 侧 --reasoning-budget 菜单对称：思考请求未自带预算时的上限
+            // 1.3.2 新增：思考请求未自带预算时的上限
             gatedSubmenu("Thinking budget  --thinking-token-budget", tag: kTagSplashThinkingBudget, items: choiceItems(
                 current: cfg.thinkingTokenBudget,
                 options: [("", "Unlimited (default)"),
@@ -7737,7 +5795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                           ("4", "4 (default)"), ("8", "8 — more throughput, less context")],
                 customLabel: "", tag: kTagSplashMaxConcurrent, custom: false)),
             // --host 非 1.2.0 才有：实测 Splash 1.1.0 已支持（同批还有 --allowed-host）。
-            // 与其它受控项一样，只由 flagAvailable 门控。与 mlx 侧同一立场：
+            // 与其它受控项一样，只由 flagAvailable 门控：
             // 默认只绑本机；要局域网共享就显式选 0.0.0.0（并务必同时设 API Key）。
             gatedSubmenu("Bind address  --host", tag: kTagSplashHost, items: choiceItems(
                 current: cfg.host,
@@ -7763,415 +5821,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ])
 
         return items
-    }
-
-    /// mlx-serve 的参数菜单。字段全部来自 `MLXConfig`（与 Splash 那套完全隔离），
-    /// 每一项都过 `gatedSubmenu` —— 引擎 `--help` 里没有该 flag 就整组置灰。
-    /// 分组与 Splash 同一套意图口径；Prefix cache 单独成组（内存层/SSD 层是同一缓存
-    /// 的两个维度，拆开会把它们稀释掉）。26.11.3 升级后隐藏了条数/驱逐等排障旋钮。
-    ///
-    /// **按模型分区门控**（本次新增）：选中图像模型时，chat 专属项整组置灰并给出
-    /// 理由（cap: .chatOnly）；选中 chat 模型时图像专属项同样置灰（cap: .imageOnly）。
-    /// 选「置灰 + 说明」而不是「整组不显示」：
-    ///   - 用户能看见"这些参数存在，只是当前模型不适用"，而不是以为自己少装了什么；
-    ///   - 菜单结构稳定，切换模型时不会出现整块条目忽隐忽现（那会让人以为菜单坏了）；
-    ///   - 与既有的 cap 门控（--mtp 缺头 / --no-vision 缺视觉塔）完全同一套机制，
-    ///     没有第二套"隐藏"逻辑要维护。
-    /// 顶部另加一行分区说明，把"为什么这一大片是灰的"一次讲清。
-    private func mlxSettingsItems() -> [NSMenuItem] {
-        var items: [NSMenuItem] = []
-        // 分区判定与 serveArguments 同源（都走 modelCaps(...).isImage）：
-        // 菜单置灰的项绝不会被拼进命令行，反之亦然。
-        let isImage = modelCaps(currentModelPackPath).isImage
-        items.append(disabled(isImage
-            ? "Image model selected — chat-only options below are greyed out and NOT passed to mlx-serve"
-            : "Chat/completion model selected — image-only options below are greyed out and NOT passed to mlx-serve"))
-        items.append(.separator())
-
-        // 隐藏项说明（原则 A）：--max-resident-mem / --os-reserve-gib / --skip-mem-preflight /
-        // --prefix-cache-entries / --idle-evict-secs / --drafter / --mtp-greedy-tail /
-        // --mtp-depth（已迁 --mtp-max-depth）/ --max-mtp-ctx / --no-decode-attn-quant
-        // 不再进菜单，但 MLXConfig 字段、tag、kMlxGatedParams 门控与拼装全保留 ——
-        // 手改 config.json 仍生效。
-        items += section("Memory & context", first: true, [
-            // --ctx-size / --kv-quant / --ple-gpu 都是解码器语义（KV 缓存、n-gram PLE 表），
-            // 图像扩散包没有 token 序列，拼上去只是白占内存 → cap: .chatOnly。
-            gatedSubmenu("Context  --ctx-size", tag: kTagMlxCtx, items: choiceItems(
-                current: cfg.mlx.ctxSize,
-                options: [("", "auto (budgeted from model + GPU memory)"),
-                          ("32768", "32K"), ("65536", "64K"),
-                          ("131072", "128K"), ("262144", "256K")],
-                customLabel: "Custom… (e.g. 96K)", tag: kTagMlxCtx), cap: .chatOnly),
-            gatedSubmenu("KV cache quant  --kv-quant", tag: kTagMlxKvQuant, items: choiceItems(
-                current: cfg.mlx.kvQuant,
-                options: [("off", "off (default)"), ("4", "4-bit"), ("8", "8-bit")],
-                customLabel: "Custom…", tag: kTagMlxKvQuant), cap: .chatOnly),
-            // 本机默认 1：单个 Flash-Next 就 ~75GB，128GB 装不下第二个大模型，
-            // 设 1 避免 LRU 反复驱逐/重载；小模型用户可自行改回 3。
-            // 常驻模型数是服务级配置（不分模型类型），图像模型同样适用 → 不加 cap。
-            gatedSubmenu("Max resident models  --max-resident-models", tag: kTagMlxResident, items: choiceItems(
-                current: cfg.mlx.maxResidentModels,
-                options: [("", "Engine default (3)"),
-                          ("1", "1 (local default — one big model stays resident)"),
-                          ("2", "2"), ("3", "3")],
-                customLabel: "Custom…", tag: kTagMlxResident)),
-            // 26.10.1：Qwen3.8-Flash-Next 专属 —— ~30GB n-gram PLE 表常驻 GPU。
-            // 实测该模型包的表正好 29.80 GiB，且**会算进 resident**；官方 Flash-Next
-            // 模型卡明确该表 mmap 不常驻时 decode 速度不变 —— 本机应保持 off，
-            // "+few% speed" 的旧文案与模型卡矛盾，已按实测口径更正。
-            gatedSubmenu("PLE table on GPU  --ple-gpu", tag: kTagMlxPleGpu, items: boolItems(
-                on: cfg.mlx.pleGpu,
-                onLabel: "Keep PLE table on GPU (+~30 GB resident, negligible speed gain on this pack)",
-                offLabel: "Read PLE table from disk (default)",
-                tag: kTagMlxPleGpu), cap: .chatOnly),
-            // 电源语义与 Splash 侧 --allow-idle-sleep 对齐：默认推理期间阻止空闲睡眠
-            gatedSubmenu("Idle sleep during inference  --no-prevent-sleep", tag: kTagMlxNoPreventSleep, items: boolItems(
-                on: !cfg.mlx.noPreventSleep,
-                onLabel: "Stay awake while loading/inferring (default)",
-                offLabel: "Allow idle sleep --no-prevent-sleep",
-                tag: kTagMlxNoPreventSleep)),
-        ])
-
-        // 前缀缓存单独成组：四项是同一缓存的不同维度（内存层 / SSD 层 / 条数 / 驱逐），
-        // 拆开会把它们稀释掉。Idle evict 放这里而非内存组 —— 用户找它的场景通常是
-        // "为什么缓存没了 / 模型被踢了"，属于缓存生命周期。
-        items += section("Prefix cache", [
-            // 内存层预算：引擎默认只给 2GB（hybrid/Qwen3.5+、sliding-ring、qwen4_exp
-            // 会自动抬到一个会话的工作上下文若更大）。本机默认显式 16GB，抬得更高。
-            // 图像模型上这两层是纯浪费（16GB RAM + 32GB SSD 白白分配），故 cap: .chatOnly。
-            gatedSubmenu("Prefix cache memory  --prefix-cache-mem", tag: kTagMlxPrefixMem, items: choiceItems(
-                current: cfg.mlx.prefixCacheMem,
-                options: [("", "Engine default (2GB; hybrid/qwen4_exp raise to session size)"),
-                          ("4GB", "4GB"), ("8GB", "8GB"), ("16GB", "16GB (local default)")],
-                customLabel: "Custom… (e.g. 6GB)", tag: kTagMlxPrefixMem), cap: .chatOnly),
-            // 本机默认 32GB：SSD 层让前缀跨重启存活（官方 11K-token 重启 TTFT 5.9s→0.7s）。
-            // 停机落盘窗口由 Service.stop 按 --shutdown-persist-secs（默认 45s）覆盖。
-            gatedSubmenu("Prefix cache SSD  --prefix-cache-disk", tag: kTagMlxPrefixDisk, items: choiceItems(
-                current: cfg.mlx.prefixCacheDisk,
-                options: [("", "Off (engine default)"),
-                          ("4GB", "4GB"), ("10GB", "10GB"), ("32GB", "32GB (local default)")],
-                customLabel: "Custom… (e.g. 10GB)", tag: kTagMlxPrefixDisk), cap: .chatOnly),
-        ])
-
-        items += section("Model & decoding", [
-            // MTP 投机解码。三态而非布尔。26.11.3 起 Metal（Mac）上头加载即默认开
-            // （dense 与 MoE 皆然），"auto" 与 "on" 在 Mac 上等价；显式传 --mtp
-            // 保留给 26.9.x 及更早（那里 MoE 默认关）。关仍只有 --no-mtp 一条路。
-            // 两道模型门：包里真带头（.mtp），且是文本模型（.chatOnly）。
-            gatedSubmenu("MTP speculative  --mtp", tag: kTagMlxMTP, items: choiceItems(
-                current: cfg.mlx.mtpMode,
-                options: [("on", "On (engine default on Mac)"),
-                          ("auto", "Auto — engine default (on when a head is loaded)"),
-                          ("off", "Off — pass --no-mtp")],
-                customLabel: "", tag: kTagMlxMTP, custom: false), cap: .mtp, .chatOnly),
-            // PLD：引擎默认开，这里只给"强制关"的出口。n-gram 投机对图像模型无意义。
-            gatedSubmenu("Prompt lookup decoding  --no-pld", tag: kTagMlxPLD, items: boolItems(
-                on: cfg.mlx.enablePLD,
-                onLabel: "Enabled (engine default)",
-                offLabel: "Force-disable --no-pld",
-                tag: kTagMlxPLD), cap: .chatOnly),
-            // 图像包里的视觉塔（如 Qwen-Image-2.1 的 Qwen3VL）是它的**文本编码器**，
-            // 关掉模型就跑不起来 —— 所以这一项在图像模型下也置灰（.chatOnly）。
-            gatedSubmenu("Vision  --no-vision", tag: kTagMlxVision, items: boolItems(
-                on: !cfg.mlx.noVision,
-                onLabel: "Load the vision encoder",
-                offLabel: "Skip it --no-vision (saves memory)",
-                tag: kTagMlxVision), cap: .vision, .chatOnly),
-            gatedSubmenu("Reasoning budget  --reasoning-budget", tag: kTagMlxReasoningBudget, items: choiceItems(
-                current: cfg.mlx.reasoningBudget,
-                options: [("", "Unlimited (default)"),
-                          ("4096", "4096 thinking tokens"), ("8192", "8192"),
-                          ("16384", "16384")],
-                customLabel: "Custom… (token count)", tag: kTagMlxReasoningBudget), cap: .chatOnly),
-        ])
-        // Metrics 不在这里出现：它被强制打开（见 MLXConfig.serveArguments）。
-        // 菜单的运行信息栏要靠它取数，做成开关只会让用户把自己看瞎。
-
-        // ── 图像（媒体 DiT）专属。基础语义取自 26.11.3 --help 原文，
-        //    其中 --ane-image / --ane-video 两项已在 26.11.3 + MiniMax-H3-Image 上
-        //    做过 5 组隔离实测（每组都真拉起引擎跑 2048×2048 文生图），结论一并记在下面。
-        //   --ane-image    把图像 DiT 每个 block 的 MLP 拿一份到 ANE 与 GPU 并行（int8/fp16 有损，
-        //                  默认关；首次请求校准一次 share（~1s）后复用）
-        //                  ⚠️ 对 minimax_h3_image 是 no-op。实测 5 组配置——(--w8a8 --ane-image)、
-        //                  再加 --ane-split 0.5、(--w8a8 --ane-video --ane-split 0.5)、
-        //                  (--ane-image --ane-split 0.5) 不传 w8a8、( --no-w8a8 --ane-image
-        //                  --ane-split 0.5)——引擎日志里 [ane] 一次都没出现，连
-        //                  "image offload ready" / "image offload declined: ..." /
-        //                  "image offload: AppleNeuralEngine framework not present" 三条都没有。
-        //                  这三条字符串在二进制里紧邻 krea: 系列，说明 image 侧 ANE offload 只对
-        //                  Krea/flux2 族实现；--help 原文 "Krea / MiniMax-H3 / ACE-Step" 里的
-        //                  MiniMax-H3 指 video 侧的 minimax_h3，并不覆盖 minimax_h3_image。
-        //   --ane-split    强制媒体 offload 的 ANE 份额（0..1），不按模型校准
-        //                  同理对 minimax_h3_image 无效——没有可分的 offload 份额。
-        //   --w8a8         图像/视频/音乐/3D DiT 的 linear 层用 rotated per-row int8×int8
-        //                  跑在 Neural Accelerators（有损、更快）；M5 级 GPU + 64GiB RAM
-        //                  上引擎**默认已开**（本机 M5 Max 128GB 正属此档），低于此配置才需显式开
-        //                  ★ 这才是 minimax_h3_image 真正的加速项：实测 DiT 每步 --no-w8a8 时 6.2s、
-        //                  w8a8 生效时 3.1s（约 2×）；且默认开，所以显式传与不传等价。
-        //   --ane-video    ⚠️ 与 --w8a8 互斥：实测同时传会把 w8a8 关掉（[w8a8] 不再 engaged），
-        //                  而 ANE 侧仍无任何收益。因此本菜单**故意不提供**该项，
-        //                  serveArguments 也永不拼它（别"顺手"补上）。
-        //   --max-concurrent  请求队列规模（n+32 个等待后新请求阻塞），默认 1
-        // 参考数据（2048×2048 文生图，M5 Max 128GB，mlx-serve 26.11.3）：峰值内存
-        //   peak_bytes = 27,690,824,548（27.69 GB，与 README 声明的 M5/64GB+ 档 27.6 GB 吻合）；
-        //   端到端 30.5s；1024×1024 请求会在 2048×2048 画布上生成再缩回
-        //   （min_generation_area 4194304），耗时同样 ~30s。
-        // 这一组只在图像模型下可用；chat 模型下整组置灰并说明（.imageOnly）。
-        items += section("Image model (media DiT)", [
-            gatedSubmenu("ANE image offload  --ane-image", tag: kTagMlxAneImage, items: boolItems(
-                on: cfg.mlx.aneImage,
-                onLabel: "Share each image DiT block's MLP to ANE (lossy) — no-op on H3-Image, Krea family only",
-                offLabel: "GPU only (default; share calibrated per Mac+model) — w8a8 is the real win here",
-                tag: kTagMlxAneImage), cap: .imageOnly),
-            gatedSubmenu("ANE split share  --ane-split (Krea only)", tag: kTagMlxAneSplit, items: choiceItems(
-                current: cfg.mlx.aneSplit,
-                options: [("", "Calibrated per model (engine default) — no-op on H3-Image"),
-                          ("0.25", "0.25 — quarter of the media MLP on ANE"),
-                          ("0.5", "0.5"), ("0.75", "0.75")],
-                customLabel: "Custom… (0..1)", tag: kTagMlxAneSplit), cap: .imageOnly),
-            // --w8a8 三态。留空 = 用引擎默认（M5 级 GPU + 64GiB RAM 上默认就是开的），
-            // 所以档位里必须把"引擎默认"和"显式开/关"分开写清楚，
-            // 否则用户以为选了 off 就一定关、选了 on 就一定更快。
-            gatedSubmenu("W8A8 DiT linears  --w8a8", tag: kTagMlxW8a8, items: choiceItems(
-                current: cfg.mlx.w8a8,
-                options: [("", "Engine default (ON for M5-class GPU with 64 GiB+ RAM)"),
-                          ("on", "Force on --w8a8 (rotated per-row int8×int8 on Neural Accelerators)"),
-                          ("off", "Force off --no-w8a8 (exact, slower, more memory)")],
-                customLabel: "", tag: kTagMlxW8a8, custom: false), cap: .imageOnly),
-            gatedSubmenu("Concurrent requests  --max-concurrent", tag: kTagMlxMaxConcurrent, items: choiceItems(
-                current: cfg.mlx.maxConcurrent,
-                options: [("", "Engine default (1)"),
-                          ("1", "1 — one generation at a time"),
-                          ("2", "2"), ("4", "4 — queue grows to n + 32 waiters")],
-                customLabel: "Custom… (queue size)", tag: kTagMlxMaxConcurrent), cap: .imageOnly),
-        ])
-
-        items += section("Serving", [
-            gatedSubmenu("Port  --port", tag: kTagMlxPort, items: choiceItems(
-                current: cfg.mlx.port,
-                options: [("11234", "11234 (mlx-serve default)"),
-                          ("8000", "8000"), ("8080", "8080"),
-                          ("11434", "11434 (Ollama drop-in)")],
-                customLabel: "Custom… (e.g. 11235)", tag: kTagMlxPort)),
-            gatedSubmenu("Bind address  --host", tag: kTagMlxHost, items: choiceItems(
-                current: cfg.mlx.host,
-                // 只给"绑本机"。暴露到局域网既不是性能收益、又降低安全性，
-                // 按"只开放安全且有效益的项"的原则不放进菜单 —— 真需要就手改配置。
-                options: [("127.0.0.1", "127.0.0.1 — this Mac only (default)")],
-                customLabel: "Custom… (e.g. 192.168.1.5)", tag: kTagMlxHost)),
-            // 26.10.1 的局域网共享走 Bonjour（--lan-share），与 --host 是两回事：
-            // 只把**点名的模型**共享给局域网推理，其余保持 host-local。
-            // 帮助原文的隐私提示会随菜单显示：共享模型的 prompt 对本机可见。
-            gatedSubmenu("LAN share  --lan-share", tag: kTagMlxLanShare, items: choiceItems(
-                current: cfg.mlx.lanShare,
-                options: [("", "Off (default)"),
-                          ("all", "all — share every model over Bonjour")],
-                customLabel: "Custom… (model ids, comma-separated)", tag: kTagMlxLanShare)),
-            gatedSubmenu("LAN discover  --lan-discover", tag: kTagMlxLanDiscover, items: boolItems(
-                on: cfg.mlx.lanDiscover,
-                onLabel: "Discover peers' models (shown as id@peer)",
-                offLabel: "Off (default)",
-                tag: kTagMlxLanDiscover)),
-            // 26.11.3 新增：外部插件排障开关（EXL3 等已移为独立插件，
-            // "a model a refused plugin served names it in its load error"）
-            gatedSubmenu("External plugins  --no-plugins", tag: kTagMlxNoPlugins, items: boolItems(
-                on: !cfg.mlx.noPlugins,
-                onLabel: "Load plugins from ~/.mlx-serve/plugins (default)",
-                offLabel: "Skip plugins --no-plugins (troubleshooting)",
-                tag: kTagMlxNoPlugins)),
-            submenuItem("Model folder…", items: modelDirItems()),
-        ])
-
-        // GGUF 路由：safetensors 模型永远走原生 MLX 引擎，这一组只影响 .gguf 输入。
-        // .gguf 是**文本模型**的分发格式（图像包全是 safetensors + diffusers 布局），
-        // 所以整组同属 chat 专属 —— 与 serveArguments 的 !isImage 守卫一一对应。
-        items += section("GGUF serving", [
-            gatedSubmenu("Engine  --engine", tag: kTagMlxEngine, items: choiceItems(
-                current: cfg.mlx.ggufEngine,
-                options: [("", "auto (route by file metadata)"),
-                          ("ds4", "ds4 — embedded engine (DSv4/Qwen3.8/GLM5.x quants)"),
-                          ("llama", "llama.cpp — everything else")],
-                customLabel: "", tag: kTagMlxEngine, custom: false), cap: .chatOnly),
-            gatedSubmenu("Serve GGUF on MLX  --mlx-gguf", tag: kTagMlxMlxGguf, items: boolItems(
-                on: cfg.mlx.mlxGguf,
-                onLabel: "EXPERIMENTAL — MLX instead of llama.cpp",
-                offLabel: "llama.cpp (default)",
-                tag: kTagMlxMlxGguf), cap: .chatOnly),
-            // DeepSeek-V4 专属草稿级（常驻 ~11GB）。26.11.3 起自带 stage 的包
-            // （如 Pruned192）默认就跑 DSpark（除非 --no-mtp），此 flag 主要面向旧包。
-            // 文本模型专属（图像 DiT 没有草稿级）→ cap: .chatOnly，与 serveArguments 守卫一致。
-            gatedSubmenu("DSpark stages  --dspark", tag: kTagMlxDspark, items: boolItems(
-                on: cfg.mlx.dspark,
-                onLabel: "On — DSpark drafts (~11 GB resident; packs shipping stages run them by default)",
-                offLabel: "Off (default; only affects packs without their own stages)",
-                tag: kTagMlxDspark), cap: .chatOnly),
-        ])
-
-        return items
-    }
-
-    /// mfluxible（图像引擎）的参数菜单。**不走 gatedSubmenu / flagForTag**：
-    /// mfluxible 配置全走环境变量，没有 serve flag 可探测，也不受 LLM 的 kGatedParams 门控。
-    /// 换 model/quantize/lora 任一项都会触发 askRestart —— 因为 LoRA 是启动时 bake 进模型的，
-    /// 每个组合独立量化缓存，不重启不生效。port/output dir 改动同样需重启（进程启动时才读）。
-    /// vMLX 引擎的参数菜单。
-    ///
-    /// vMLX 参数菜单。分四组，全用固定档位（choiceItems/boolItems）——自由文本入口要在
-    /// pickCustom 里逐 tag 校验，非常规值手改 config.json 仍然生效
-    /// （与 Splash 隐藏项同一纪律：隐藏 ≠ 删字段）。
-    ///
-    /// **已摘出菜单的三项**（字段与 serveArguments 拼装都保留，手改配置仍生效）：
-    ///   - --speculative-model：与包内置原生 MTP 抢通道，本默认包不需要
-    ///   - --default-enable-thinking / --default-temperature：包内 jang_config.json
-    ///     已定死（reasoning.default="on"、temp 0.6/1.0），菜单再暴露就是第二个真值来源
-    ///
-    /// **默认值全部来自真机冒烟**（Ornith JANG_4M：12s 就绪 / 400tok 102.2 tok/s），
-    /// 不是照抄引擎文档。
-    private func vmlxSettingsItems() -> [NSMenuItem] {
-        var items: [NSMenuItem] = []
-        items.append(disabled("Changes apply on restart"))
-        items.append(.separator())
-
-        items += section("Serving", first: true, [
-            submenuItem("Port  --port", items: choiceItems(
-                current: cfg.vmlx.port,
-                options: [("18000", "18000 (vMLX default)"), ("18001", "18001"), ("18080", "18080")],
-                customLabel: "", tag: kTagVmlxPort, custom: false)),
-            submenuItem("Host  --host", items: choiceItems(
-                current: cfg.vmlx.host,
-                options: [("127.0.0.1", "127.0.0.1 (this Mac only)"),
-                          ("0.0.0.0", "0.0.0.0 (LAN — pair with API key)")],
-                customLabel: "", tag: kTagVmlxHost, custom: false)),
-            // API Key 走"当前值 + Set/Clear"两段式（与 splash 的 apiKeyItems 同风格），
-            // 不用 choiceItems：密钥是自由文本，档位化没有意义，还会把明文列进菜单。
-            submenuItem("API Key  --api-key", items: vmlxApiKeyItems()),
-            submenuItem("Max concurrent  --max-num-seqs", items: choiceItems(
-                current: cfg.vmlx.maxNumSeqs,
-                options: [("", "Engine default"), ("1", "1"), ("2", "2"),
-                          ("4", "4"), ("8", "8"), ("16", "16")],
-                customLabel: "", tag: kTagVmlxMaxNumSeqs, custom: false)),
-        ])
-
-        // 这一组是**生死项**：MTP 必须关，否则本包加载即崩（2304/1536 params not in model）。
-        // Text only 是可选的省内存开关，但会牺牲视觉 —— 所以默认关，并在菜单里说清代价。
-        items += section("Loading", [
-            submenuItem("Disable native MTP  --disable-native-mtp", items: boolItems(
-                on: cfg.vmlx.disableNativeMtp,
-                onLabel: "On (required — this pack crashes with MTP on)", offLabel: "Off (use MTP head)",
-                tag: kTagVmlxDisableNativeMtp)),
-            submenuItem("Text only  --text-only", items: boolItems(
-                on: cfg.vmlx.textOnly,
-                onLabel: "On (saves ~3.5 GB, DISABLES image/video input)", offLabel: "Off (vision works)",
-                tag: kTagVmlxTextOnly)),
-            submenuItem("Disable DFlash2 drafter  --no-bundled-dflash2", items: boolItems(
-                on: cfg.vmlx.noBundledDflash2,
-                onLabel: "On (batched engine + all caches — long context best)",
-                offLabel: "Off (drafter on — FORCES non-batched engine, caches dead)",
-                tag: kTagVmlxNoBundledDflash2)),
-            disabled("Drafter on disables continuous batching and every cache flag above."),
-        ])
-
-        items += section("Memory & cache", [
-            // 引擎默认只按显存 15% 给 KV 缓存，这是提速的最大杠杆
-            submenuItem("Cache memory  --cache-memory-mb", items: choiceItems(
-                current: cfg.vmlx.cacheMemoryMb,
-                options: [("8192", "8192 (8 GB)"), ("16384", "16384 (16 GB, tested best)"),
-                          ("24576", "24576 (24 GB)"), ("32768", "32768 (32 GB)")],
-                customLabel: "", tag: kTagVmlxCacheMemoryMb, custom: false)),
-            // hybrid 模型专有：0 = 纯 SSD，prefix cache 命中会因缺 SSM 状态而白费
-            submenuItem("SSM state cache  --ssm-state-cache-size", items: choiceItems(
-                current: cfg.vmlx.ssmStateCacheSize,
-                options: [("0", "0 (SSD only — prefix hits wasted)"),
-                          ("4", "4"), ("8", "8 (tested best)"), ("16", "16")],
-                customLabel: "", tag: kTagVmlxSsmStateCacheSize, custom: false)),
-            submenuItem("KV quantization  --kv-cache-quantization", items: choiceItems(
-                current: cfg.vmlx.kvCacheQuantization,
-                options: [("q8", "q8 (half KV memory, no slowdown)"),
-                          ("q4", "q4 (smaller, some quality loss)"),
-                          ("none", "none (full precision)")],
-                customLabel: "", tag: kTagVmlxKvQuant, custom: false)),
-            submenuItem("Block disk cache  --block-disk-cache-max-gb", items: choiceItems(
-                current: cfg.vmlx.blockDiskCacheMaxGb,
-                options: [("16", "16 GB"), ("32", "32 GB"),
-                          ("64", "64 GB (default)"), ("128", "128 GB")],
-                customLabel: "", tag: kTagVmlxBlockDiskMaxGb, custom: false)),
-            submenuItem("Paged cache  --use-paged-cache", items: boolItems(
-                on: cfg.vmlx.usePagedCache,
-                onLabel: "On (KV blocks stay in RAM — faster prefix reuse)",
-                offLabel: "Off (disk-only — restores KV from SSD)",
-                tag: kTagVmlxUsePagedCache)),
-        ])
-
-        items += section("Decoding", [
-            submenuItem("Continuous batching  --continuous-batching", items: boolItems(
-                on: cfg.vmlx.continuousBatching,
-                onLabel: "On (recommended — throughput)", offLabel: "Off",
-                tag: kTagVmlxContinuousBatch)),
-            submenuItem("Prefix cache  --enable-prefix-cache", items: boolItems(
-                on: cfg.vmlx.enablePrefixCache,
-                onLabel: "On (engine default — KV reuse for repeated prefixes)",
-                offLabel: "Off (--disable-prefix-cache)",
-                tag: kTagVmlxPrefixCache)),
-            submenuItem("Max output tokens  --max-tokens", items: choiceItems(
-                current: cfg.vmlx.maxTokens,
-                options: [("", "Engine default (4096 / 16384 reasoning)"),
-                          ("2048", "2048"), ("4096", "4096"),
-                          ("8192", "8192"), ("16384", "16384")],
-                customLabel: "", tag: kTagVmlxMaxTokens, custom: false)),
-            submenuItem("Max prompt tokens  --max-prompt-tokens", items: choiceItems(
-                current: cfg.vmlx.maxPromptTokens,
-                options: [("32768", "32768 (32K)"), ("65536", "65536 (64K)"),
-                          ("131072", "131072 (128K)"),
-                          ("262144", "262144 (256K — native, tested)")],
-                customLabel: "", tag: kTagVmlxMaxPromptTokens, custom: false)),
-        ])
-
-        items += section("Diagnostics", [
-            submenuItem("Log level  --log-level", items: choiceItems(
-                current: cfg.vmlx.logLevel,
-                options: [("", "Engine default"), ("DEBUG", "DEBUG"), ("INFO", "INFO"),
-                          ("WARNING", "WARNING"), ("ERROR", "ERROR")],
-                customLabel: "", tag: kTagVmlxLogLevel, custom: false)),
-            // JANG affine 包在未传 --enable-jit 时会自行开 JIT，这是唯一逃生门
-            submenuItem("Disable JIT  --no-jit", items: boolItems(
-                on: cfg.vmlx.noJit,
-                onLabel: "On (escape hatch if JIT crashes)", offLabel: "Off (default — JIT auto-on)",
-                tag: kTagVmlxNoJit)),
-        ])
-        return items
-    }
-
-    /// vMLX 的 API Key 子菜单。与 splash 的 apiKeyItems() 同风格（当前值 + Set/Clear），
-    /// 但绑的是 cfg.vmlx.apiKey —— 两个引擎的密钥互不覆盖。
-    /// 只显示长度不显示明文：菜单会被截图、也会进 --dump-menu 的输出。
-    private func vmlxApiKeyItems() -> [NSMenuItem] {
-        let cur = cfg.vmlx.apiKey.isEmpty ? "not set (no auth)"
-                                          : "set (\(cfg.vmlx.apiKey.count) chars)"
-        let items = [disabled("Current: \(cur)"), .separator()]
-        let set = NSMenuItem(title: "Set / change…", action: #selector(setVmlxAPIKey), keyEquivalent: "")
-        set.target = self
-        set.tag = kTagVmlxApiKey
-        let clear = NSMenuItem(title: "Clear", action: #selector(clearVmlxAPIKey), keyEquivalent: "")
-        clear.target = self
-        clear.tag = kTagVmlxApiKey
-        clear.isEnabled = !cfg.vmlx.apiKey.isEmpty
-        return items + [set, clear]
-    }
-
-    /// vMLX 的 --speculative-model 子菜单。草稿模型是绝对路径或 org/repo，
-    /// 无法枚举成档位，所以同样走 Set/Clear。
-    private func vmlxSpecModelItems() -> [NSMenuItem] {
-        let cur = cfg.vmlx.speculativeModel.isEmpty ? "not set (native MTP head used)"
-                                                    : cfg.vmlx.speculativeModel
-        let items = [disabled("Current: \(cur)"), .separator()]
-        let set = NSMenuItem(title: "Set / change…", action: #selector(setVmlxSpecModel), keyEquivalent: "")
-        set.target = self
-        set.tag = kTagVmlxSpecModel
-        let clear = NSMenuItem(title: "Clear (use native MTP)", action: #selector(clearVmlxSpecModel), keyEquivalent: "")
-        clear.target = self
-        clear.tag = kTagVmlxSpecModel
-        clear.isEnabled = !cfg.vmlx.speculativeModel.isEmpty
-        return items + [set, clear]
     }
 
     private func mfluxibleSettingsItems() -> [NSMenuItem] {
@@ -8656,47 +6305,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         cfg.save(); applyConfig(cfg); askRestart("Output dir set: \(url.path)", tab: .image)
     }
 
-    /// 手动指定模型目录 —— 兜住"每台电脑路径不一致"和 `--model-dir` 指到别处的情况。
-    private func modelDirItems() -> [NSMenuItem] {
-        let cur = activeEngine == .mlx ? cfg.mlx.modelDir : cfg.modelDirSplash
-        var items: [NSMenuItem] = []
-        items.append(disabled(engineModelsDir.path))
-        items.append(.separator())
-        let pick = NSMenuItem(title: "Choose folder…", action: #selector(pickModelDir), keyEquivalent: "")
-        pick.target = self
-        items.append(pick)
-        let auto = NSMenuItem(title: "Use auto-detected", action: #selector(clearModelDir), keyEquivalent: "")
-        auto.target = self
-        auto.isEnabled = !cur.isEmpty
-        items.append(auto)
-        return items
-    }
-
-    /// 模型目录只属于 **Chat 页签**（modelDirItems 仅出现在 mlxSettingsItems 里，
-    /// Image 侧的 mfluxible 没有"模型发现目录"语义）。所以这两个动作显式 `withTab(.chat)`：
-    /// 菜单项点击发生在构建之后，此时 activeEngine 可能已被 menuWillOpen 切到 mfluxible，
-    /// 不锁上下文就会把路径误写进 splash/mlx 之外的分支。
-    @objc func pickModelDir() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = withTab(.chat) { engineModelsDir }
-        panel.prompt = "Use this folder"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        withTab(.chat) {
-            if activeEngine == .mlx { cfg.mlx.modelDir = url.path } else { cfg.modelDirSplash = url.path }
-        }
-        cfg.save(); applyConfig(cfg); invalidateModelList(); invalidateModelCapsCache(); refresh()
-    }
-
-    @objc func clearModelDir() {
-        withTab(.chat) {
-            if activeEngine == .mlx { cfg.mlx.modelDir = "" } else { cfg.modelDirSplash = "" }
-        }
-        cfg.save(); applyConfig(cfg); invalidateModelList(); invalidateModelCapsCache(); refresh()
-    }
-
     private func apiKeyItems() -> [NSMenuItem] {
         let cur = cfg.apiKey.isEmpty ? "not set (no auth)" : "set (\(cfg.apiKey.count) chars)"
         let items = [disabled("Current: \(cur)"), NSMenuItem.separator()]
@@ -8742,14 +6350,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 恰恰是它能直接选。
     // MARK: 引擎切换
 
-    /// Chat 页签的引擎清单：**Splash、MLX Serve 与 vMLX 三个**。
+    /// Chat 页签的引擎清单。
     ///
     /// mfluxible 归 Image 页签独占，不在这里出现 —— 否则用户会选到一个
-    /// `chatEngine` 根本不接受的值（slot() 只会把它兜底成 mlx），表现为"点了没反应"。
+    /// `chatEngine` 根本不接受的值（slot() 只会把它兜底成 splash），表现为"点了没反应"。
     /// 勾号按 `cfg.chatEngine` 打（真值），不读 activeEngine：Image 页签激活时
     /// activeEngine 是 mfluxible，读它会让 Chat 子菜单里三项都不打勾。
     private func engineItems() -> [NSMenuItem] {
-        [Engine.splash, Engine.mlx, Engine.vmlx].map { e in
+        [Engine.splash].map { e in
             let it = NSMenuItem(title: e.displayName, action: #selector(pickEngine(_:)), keyEquivalent: "")
             it.target = self
             it.representedObject = e.rawValue
@@ -8764,10 +6372,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 没有可选引擎，所以这里的目标页签恒为 `.chat`，不需要 sender 携带页签归属。
     /// 也因此 `representedObject` 继续存 Engine 的 rawValue，与页签 stamp 机制不冲突。
     ///
-    /// **必须先停**：Splash 与 MLX Serve 都落在 Chat 这一个 slot 上，直接换会留下
-    /// "菜单显示 MLX、实际还占着端口跑 Splash"的错乱状态，且新引擎的 pid 会覆盖
-    /// pidfile、把旧进程变成孤儿。Image 侧完全不受影响（各占端口、各写 pidfile）——
-    /// 这正是双引擎并行与旧版"三引擎互斥"的本质区别。
+    /// **必须先停**：Chat 侧只有一个引擎可选，但换引擎仍要先停掉旧进程 ——
+    /// 否则会留下"菜单显示新引擎、实际还占着端口跑旧引擎"的错乱状态，
+    /// 且新引擎的 pid 会覆盖 pidfile、把旧进程变成孤儿。
+    /// Image 侧完全不受影响（各占端口、各写 pidfile）。
     @objc func pickEngine(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let e = Engine(rawValue: raw),
@@ -8812,9 +6420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 只有 Chat 页签的引擎可选（Image 恒为 mfluxible，没有 imageEngine 字段）
         if tab == .chat { cfg.chatEngine = e }
         cfg.activeTab = tab
-        // Chat 侧若仍是非法的 .mfluxible（老配置残留），slot() 会按 mlx 兜底；
+        // Chat 侧若仍是非法的 .mfluxible（老配置残留），slot() 会按 splash 兜底；
         // 这里顺手把真值修正过来，避免每次切页签都走兜底分支。
-        if cfg.chatEngine == .mfluxible { cfg.chatEngine = .mlx }
+        if cfg.chatEngine == .mfluxible { cfg.chatEngine = .splash }
         cfg.save()
         invalidateModelCapsCache()   // 换引擎 = 换模型集，能力探测结果作废
         applyTab(cfg, tab)
@@ -8822,32 +6430,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// 按引擎分发：能用引擎自己的 list 就用（口径和引擎一致），
     /// 没有这个命令的（Splash 只有 serve/claude/opencode/codex/hermes）才退回扫目录。
-    /// 返回**带分区**的条目（见 ModelEntry）：mlx 一个引擎同时服务文本与图像模型，
-    /// 菜单必须分组显示，所以清单本身就得带上类型 —— 而不是分两次跑 `mlx-serve list`。
-    fileprivate func installedModels() -> [ModelEntry] {
-        // 菜单每次重建都会走到这里，而 MLX 分支要跑 `mlx-serve list`（一个进程）。
-        // 刷新频率提到 1 秒后，每秒起一个进程就太浪费了 —— 模型库很少变，缓存 60 秒。
+    fileprivate func installedModels() -> [String] {
+        // 菜单每次重建都会走到这里，而 Splash 分支要扫目录。
+        // 刷新频率提到 1 秒后，每秒扫一次太浪费了 —— 模型库很少变，缓存 60 秒。
         // 换引擎 / 换模型 / 换模型目录时会主动失效（见 invalidateModelList）。
         //
         // **按引擎分键**：双页签下 `buildMenu()` 一次要为 Chat 与 Image 各构建一份清单，
-        // 共用一份缓存会被来回冲掉 —— 每次重建都重跑 `mlx-serve list` + mfluxible 探测
-        // （两者都要 spawn 进程），菜单刷新会明显变卡。分键后各引擎的结果互不覆盖。
+        // 共用一份缓存会被来回冲掉 —— 每次重建都重跑一遍探测（mfluxible 要 spawn python），
+        // 菜单刷新会明显变卡。分键后各引擎的结果互不覆盖。
         let key = activeEngine
         if let c = modelListCache[key], Date().timeIntervalSince(c.at) < 60 { return c.list }
-        let list: [ModelEntry]
+        let list: [String]
         switch activeEngine {
-        case .mlx:    list = mlxInstalledModels()
-        // Splash 只服务文本生成（图像包在扫描阶段就被排除），整表标 .chat
-        case .splash: list = splashInstalledModels().map { ModelEntry(name: $0, kind: .chat) }
-        // 图像引擎与两个 LLM 引擎同一原则：只列本机已下载的。
+        // Splash 只服务文本生成（图像包在扫描阶段就被排除）
+        case .splash: list = splashInstalledModels()
+        // 图像引擎：只列本机已下载的。
         // 探测在后台 tick 里做（要 spawn python），这里只读缓存，绝不阻塞主线程。
-        case .mfluxible: list = mfluxibleInstalledModels().map { ModelEntry(name: $0, kind: .image) }
-        // vMLX 同时能跑两类布局：Models 下的实体包 + Models/hf-hub 里的 HF 缓存包
-        //（见 vmlxInstalledModels 的注释：不能复用 splashInstalledModels，它会把
-        // hf-hub 当 org 列出垃圾条目）
-        case .vmlx:   list = vmlxInstalledModels()
+        case .mfluxible: list = mfluxibleInstalledModels()
         // sd.cpp 的模型清单 = 模型目录下扫到的 .gguf。探测是纯文件系统操作
-        // （不像 mfluxible/vmlx 要 spawn Python），所以不需要等后台 tick。
+        // （不像 mfluxible 要 spawn Python），所以不需要等后台 tick。
         case .sdcpp:  list = sdcppInstalledModels()
         }
         // **探测未完成时不要把结果写进 60 秒缓存**。
@@ -8869,7 +6470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// 只取名字（丢弃分区）的便捷入口：给不需要分组的调用点用。
-    fileprivate func installedModelNames() -> [String] { installedModels().map { $0.name } }
+    fileprivate func installedModelNames() -> [String] { installedModels() }
 
     private func invalidateModelList() {
         modelListCache.removeAll()
@@ -8915,8 +6516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 找权重。用户手工摆进 `~/Models/<org>/<name>` 的包**永远不会**被它看到。
     ///
     /// 判定沿用全文件唯一那份 `isDiffusionPipelinePackage`（根有 model_index.json 且
-    /// 含 `_class_name`），不另造第二份真相。只扫两层（org/name），与
-    /// `vmlxInstalledModels` / `mlxInstalledModels` 的扫盘分支同深度。
+    /// 含 `_class_name`），不另造第二份真相。只扫两层（org/name）。
     ///
     /// **不判断它能不能被引擎加载** —— 那是 `MfluxibleCompat` 的事。
     /// 这里只回答「盘上有没有这么一个扩散包」，两类结论分开才不会有过滤式静默。
@@ -8971,50 +6571,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         return out
     }
 
-    /// mlx-serve 自带 `list` 子命令，输出是 `NAME  TYPE  SIZE` 表格。
-    /// 命令失败（引擎没装 / 被换过）时退回扫 <models>/<org>/<repo>。
-    ///
-    /// **按 TYPE 分区返回**（见 ModelEntry / ModelKind）：chat/completion → .chat，
-    /// image → .image，其余（embedding/vision/audio/text 与未来新增类型）→ .other，
-    /// 由 modelItems 丢掉。这是上一版「白名单只留 chat、直接过滤 image」的升级：
-    /// 过滤虽然挡住了图像权重混进 LLM 菜单，但用户从此**选不到**图像模型
-    /// （而 mlx-serve 本来就正经支持它们，如 MiniMax-H3 / Qwen-Image-2.1）。
-    /// 分组隔离同样解决混排问题，且两边都可选。
-    ///
-    /// 纪律不变：**只列 `list` 实际输出的包**（或退回扫盘时只列盘上真有的包），
-    /// 绝不列引擎支持的幻影清单。
-    /// vMLX 的本机模型清单。**不能直接复用 splashInstalledModels()**：
-    /// 那个函数的第 1 段把 `engineModelsDir` 下的 `<owner>/<name>` 无判定地全部收下，
-    /// 而 vMLX 的 engineModelsDir 是 Models 根 —— 那会把 `hf-hub` 当成 owner，
-    /// 列出 `hf-hub/models--dealignai--Ornith...` 这种垃圾条目。
-    ///
-    /// 这里把两种布局分开扫，各自用自己的判定：
-    ///   ① 实体包 `<Models>/<org>/<model>`：必须有 config.json / model_index.json /
-    ///      *.safetensors 之一（looksLikeModelPackage），并排除图像扩散包。
-    ///      这条判定顺带滤掉 `Models/incoai/incoai` 这类「装着模型的中间目录」。
-    ///   ② HF 缓存 `<hfHubDir>/models--<org>--<name>`：显示成 `org/name`，
-    ///      与 VmlxConfig.resolvedModelArg 的解析口径一致（它也是按这个名字反查 refs/main）。
-    ///
-    /// 只扫两层：与 mlxInstalledModels 的扫盘分支同深度，保持两个页签行为一致。
-    /// **且只列 vMLX 原生包**（见下面的 isVmlxNativePackage）—— 用户在 Models 下
-    /// 为其他引擎准备的通用包不进这个菜单。
-    ///
-    /// 是否为 **vMLX 原生包**（JANG 量化包 / vMLX 定制包）。
+    /// 是否为 **JANG 原生包**（JANG 量化包 / 定制包）。
     ///
     /// 判据：包根带 `jang_config.json`（JANG 的采样/思考/上下文预设）
-    /// 或 `vmlx_mtp_tuning.json`（原生 MTP 调参档）。这两个文件属 vMLX / JANG
-    /// 生态专有，通用 mlx-community 包与 splash 包都没有 —— 真机实测
-    /// `~/Models` 下 6 个实体包 + 5 个 HF 缓存包里**只有 Ornith 命中**。
+    /// 或 `vmlx_mtp_tuning.json`（原生 MTP 调参档）。这两个文件属 JANG 生态专有，
+    /// 通用包与 splash 包都没有。
     ///
-    /// 为什么要这道过滤：vMLX 页签的 Model 菜单若把 Models 下所有包都列出来，
-    /// 用户会看到一堆「为别的引擎下的」模型。要跑非 JANG 包仍有
-    /// 「Custom model (org/repo or path)…」入口，不会堵死。
-    private func isVmlxNativePackage(at dir: URL) -> Bool {
-        isVmlxNativePackageDir(dir)
+    /// splash 的模型清单要用它把这类包排除掉：它们没在 splash 转换过，
+    /// 列进菜单只会让用户选到一个起不来的服务。
+    private func isJangNativePackage(at dir: URL) -> Bool {
+        isJangNativePackageDir(dir)
     }
 
     /// HF 缓存条目 → 当前快照目录（`refs/main` 指向的那份）。读不到返回 nil。
-    /// 与 `VmlxConfig.resolvedModelArg` 同一套解析规则（refs/main 必须 trim）。
     private func hfCacheSnapshot(_ entryDir: URL) -> URL? {
         hfCacheSnapshotDir(entryDir)
     }
@@ -9029,7 +6598,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 排除项：`--lora-model-dir` 指向的目录里可能有 .gguf 形态的 LoRA，
     /// 但 LoRA 不会和扩散模型放同一层；这里按"与当前 modelPath 同目录"过滤，
     /// 避免把 LoRA 或 text encoder 误列成可选模型。
-    private func sdcppInstalledModels() -> [ModelEntry] {
+    private func sdcppInstalledModels() -> [String] {
         let fm = FileManager.default
         // 与当前扩散模型同目录 —— 用户把全家桶放在一起，这就是模型库
         let dir = (cfg.sdcpp.modelPath as NSString).deletingLastPathComponent
@@ -9043,141 +6612,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             guard fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
             out.append(n)
         }
-        return out.map { ModelEntry(name: $0, kind: .image) }
-    }
-
-    private func vmlxInstalledModels() -> [ModelEntry] {
-        let fm = FileManager.default
-        var out: [String: ModelKind] = [:]
-
-        // ① 实体包：<Models>/<org>/<model>
-        let root = unifiedModelsRoot
-        if let owners = try? fm.contentsOfDirectory(atPath: root.path) {
-            for owner in owners where !owner.hasPrefix(".") {
-                // hf-hub 是缓存布局的容器，不是 org，交给下面第 ② 段
-                if owner == "hf-hub" { continue }
-                // derived/ 是本项目生成的派生包目录（复制了 jang_config.json，
-                // 会被 isVmlxNativePackage 判成原生包），不是用户可独立运行的模型。
-                if owner == "derived" { continue }
-                let dir = root.appendingPathComponent(owner)
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
-                for name in names where !name.hasPrefix(".") {
-                    let pkg = dir.appendingPathComponent(name)
-                    var pkgIsDir: ObjCBool = false
-                    guard fm.fileExists(atPath: pkg.path, isDirectory: &pkgIsDir), pkgIsDir.boolValue else { continue }
-                    guard looksLikeModelPackage(at: pkg) else { continue }
-                    // vMLX 只服务文本生成，图像扩散包不列（与 splash 同一纪律）
-                    if isDiffusionPipelinePackage(at: pkg) { continue }
-                    if isImageModelPackage(at: pkg) { continue }
-                    // 只列 vMLX 原生（JANG / vMLX 定制）包
-                    guard isVmlxNativePackage(at: pkg) else { continue }
-                    out["\(owner)/\(name)"] = .chat
-                }
-            }
-        }
-
-        // ② HF 缓存：models--<owner>--<name>
-        // repo 名里本身可能含 "--"，所以只按第一处分隔（与 huggingface_hub 解析一致）
-        if let entries = try? fm.contentsOfDirectory(atPath: hfHubDir.path) {
-            for e in entries where e.hasPrefix("models--") {
-                let body = e.dropFirst("models--".count)
-                guard let sep = body.range(of: "--") else { continue }
-                let owner = String(body[body.startIndex..<sep.lowerBound])
-                let name  = String(body[sep.upperBound...])
-                if owner.isEmpty || name.isEmpty { continue }
-                let entry = hfHubDir.appendingPathComponent(e)
-                if isDiffusionHFCacheEntry(entry) { continue }
-                // 判定必须落在快照目录上：不同 revision 的包内容可能完全不同
-                guard let snap = hfCacheSnapshot(entry), isVmlxNativePackage(at: snap) else { continue }
-                if out["\(owner)/\(name)"] == nil { out["\(owner)/\(name)"] = .chat }
-            }
-        }
-
-        // fail-open：配置里的模型无论如何都要出现 —— 用户手填非 JANG 包时
-        // 不至于「菜单里看不见自己在跑什么」。绝对路径不塞（不是 org/repo 形态）。
-        let configured = cfg.vmlx.model
-        if configured.contains("/"), !configured.hasPrefix("/"), out[configured] == nil {
-            out[configured] = .chat
-        }
-
-        return out.keys.sorted().map { ModelEntry(name: $0, kind: out[$0] ?? .other) }
-    }
-
-    private func mlxInstalledModels() -> [ModelEntry] {
-        let fm = FileManager.default
-        // 用字典而非 Set 去重：同名条目以先出现的 TYPE 为准（list 输出不会重名，
-        // 这里是防御性写法，避免引擎某天重复打印时产生两条一模一样的菜单项）。
-        var out: [String: ModelKind] = [:]
-
-        let r = run(engineBin, ["list"])
-        if r.status == 0 {
-            for line in r.out.split(separator: "\n") {
-                let s = line.trimmingCharacters(in: .whitespaces)
-                // 跳过表头、空行，以及引擎启动时那行 [mem] 调试输出
-                if s.isEmpty || s.hasPrefix("NAME") || s.hasPrefix("[") { continue }
-                let cols = s.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-                // 首列就是 org/repo
-                guard let name = cols.first, name.contains("/") else { continue }
-                // derived/ 是本项目生成的派生包目录，不是用户可独立运行的模型；
-                // mlx-serve list 会照实列出它，这里排除（与下面扫盘兜底同一纪律）。
-                if name.hasPrefix("derived/") { continue }
-                // 第 2 列 TYPE（26.11.3 实测取值：chat/completion/image/embedding/vision/audio/text）。
-                // 只认「纯字母（可含连字符）」的 token 为 TYPE：第 2 列若是数字（如老版输出
-                // 只有 NAME SIZE 时的 "30.8"），按 TYPE 缺失走下面的 marker 兜底，
-                // 避免把尺寸误读成类型而误杀 chat 模型。
-                if cols.count >= 2, !cols[1].isEmpty,
-                   cols[1].allSatisfy({ $0.isLetter || $0 == "-" }) {
-                    if out[name] == nil { out[name] = ModelKind(listType: cols[1]) }
-                    continue
-                }
-                // TYPE 缺失 / 无法解析的兜底：按盘上包 marker 判分区（model_index.json 的
-                // 扩散管线，或 config.json 的 image 分区 —— 见 isImageModelPackage）。
-                // 选「marker 判定」而非「保守排除」，是因为老版 list 只输出 NAME 一列，
-                // 保守排除会把整个 chat 菜单清空（误杀正常 chat 模型）；marker 判定
-                // 对老输出保持既有行为，同时让图像包落到正确的那一组。
-                if out[name] == nil {
-                    out[name] = isImageModelPackage(at: mlxModelsDir.appendingPathComponent(name))
-                        ? .image : .chat
-                }
-            }
-        }
-
-        if out.isEmpty {
-            // 兜底扫盘只在 `list` 完全没给出可解析的条目时才做（引擎没装 / 被换过 /
-            // 输出格式彻底变了）。**注意不能改成「没有 chat 模型就扫盘」**：那样
-            // 引擎如实报告 embedding/audio 时会被扫盘分支重新标成 chat，反而制造误混。
-            if let owners = try? fm.contentsOfDirectory(atPath: mlxModelsDir.path) {
-                for owner in owners where !owner.hasPrefix(".") {
-                    // derived/ 为派生包目录，与上面 list 分支的排除保持一致
-                    if owner == "derived" { continue }
-                    let dir = mlxModelsDir.appendingPathComponent(owner)
-                    var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                    if let names = try? fm.contentsOfDirectory(atPath: dir.path) {
-                        for name in names where !name.hasPrefix(".") {
-                            let pkg = dir.appendingPathComponent(name)
-                            var pkgIsDir: ObjCBool = false
-                            guard fm.fileExists(atPath: pkg.path, isDirectory: &pkgIsDir), pkgIsDir.boolValue else { continue }
-                            // 只收「看起来是模型包」的目录（config.json / model_index.json /
-                            // *.safetensors）：模型库里混放的非模型目录（如 WorkBuddy/files）
-                            // 旧逻辑会当成幻影模型列进菜单，这里一并排除（同一根因的扫描无判定问题）。
-                            guard looksLikeModelPackage(at: pkg) else { continue }
-                            // 按 marker 分区（与 list 分支的兜底共用 isImageModelPackage，单一真相）：
-                            // 图像包落进图像组而不是被丢掉 —— 分组已经隔离了混排风险，
-                            // 且这条兜底路径同样不该让用户选不到图像模型。
-                            out["\(owner)/\(name)"] = isImageModelPackage(at: pkg) ? .image : .chat
-                        }
-                    }
-                }
-            }
-        }
-
-        // 只列本机真实已下载的模型：配置模型不再强插 ——
-        // 没下载就不该出现在菜单里（无勾选是预期行为，状态栏 KPI 行仍显示配置名）。
-        // 排序按名字（稳定、可预期）；.other 类型交给 modelItems 丢掉。
-        return out.keys.sorted().map { ModelEntry(name: $0, kind: out[$0] ?? .other) }
+        return out
     }
 
     private func splashInstalledModels() -> [String] {
@@ -9225,9 +6660,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 // 快照读不到 → 保留（fail-open，维持既有「有条目就列出」行为，不误杀）。
                 let entry = hfHubDir.appendingPathComponent(e)
                 if isDiffusionHFCacheEntry(entry) { continue }
-                // vMLX 原生包（如 JANG 量化）只在 vmlx 引擎下可用，未在 splash 转换过，
+                // JANG 原生包（如 JANG 量化）没在 splash 转换过，
                 // 列进 splash 菜单只会误导；判定同样落在快照目录上，读不到则 fail-open 保留。
-                if let snap = hfCacheSnapshot(entry), isVmlxNativePackage(at: snap) { continue }
+                if let snap = hfCacheSnapshot(entry), isJangNativePackage(at: snap) { continue }
                 // 草稿头 / 投机解码头（`*-DFlash2`、`*-Draft`、`draft-*`）：**任意 owner**
                 // 都不是可独立服务的目标模型。先按容器名判 —— 容器名就是真实模型名，且这条
                 // 不依赖 `refs/main`（只落了 snapshots、没写 refs/main 的条目也要拦住）。
@@ -9287,8 +6722,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 当前跑 dealignai 时第 3 步只展开 dealignai/，unsloth/ 下的包**永远不会**被看到，
         // 用户明明下好了却选不到。这就是需要第四步的全部理由。
         //
-        // **为什么扫 `~/Models` 是安全的**：它不是"任意目录"，而是 vMLX / sd.cpp 两个引擎
-        // 共用的统一模型库根（见 unifiedModelsRoot 的说明），里面摊着大量**不属于 splash**
+        // **为什么扫 `~/Models` 是安全的**：它不是"任意目录"，而是 sd.cpp 引擎
+        // 使用的统一模型库根（见 unifiedModelsRoot 的说明），里面摊着大量**不属于 splash**
         // 的东西。之所以仍能安全枚举，是因为下面复用**唯一判据** isServableSplashPackage：
         // 图像扩散包（Qwen/Qwen-Image-2.1）、HF 缓存容器（hf-hub/models--*）、草稿头
         // （RadixArk/*-Dflash2）、组件目录（KasugaiSakura/text_encoders、vae）与空目录
@@ -9353,7 +6788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 这一行不改配置、不触发下载，纯粹保证「当前项可见且可勾选」。空串跳过
         //（未设置模型时不制造幻影条目）。image 侧无此需求：它的清单源自当前模型目录。
         //
-        // 形态守卫（与 vmlxInstalledModels 的 configured 守卫同款）：splash 的模型 id
+        // 形态守卫：splash 的模型 id
         // 是 owner/name，必含 "/" 且不以 "/" 开头（绝对路径不是合法的 splash 模型 id）。
         // 没有它会怎样：cfg.model 一旦被写脏（历史 bug —— Image 的条目误绑
         // pickChatModel，把扩散模型文件名写进了这里），这条兜底会把脏值照原样塞进
@@ -9533,7 +6968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// （与 build.sh 里"pkill App 不会杀引擎子进程"是同一个坑）。
     ///
     /// 两侧都标停机过渡态：菜单在等待期间对两个页签都显示"正在停止…"，
-    /// 避免用户以为某一侧没被停掉而重复下发。落盘窗口最长 46s（mlx 档），
+    /// 避免用户以为某一侧没被停掉而重复下发。落盘窗口最长 16s（splash 档），
     /// 所以全程在后台队列，主线程不死等 —— 否则退出时菜单栏会卡死到强杀。
     func stopAllEngines(completion: @escaping () -> Void) {
         for t in Tab.allCases { setStopping(t, true) }
@@ -9569,7 +7004,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private func stopTab(_ tab: Tab) {
         followTab(tab)
         let s = slotFor(tab)
-        // 优雅停机窗口按引擎分档（Splash 16s / mlx 46s / mfluxible 8s），轮询提前退出；
+        // 优雅停机窗口按引擎分档（Splash 16s / mfluxible 8s / sd.cpp 10s），轮询提前退出；
         // 全程后台队列 + "正在停止…"过渡态，主线程不阻塞。
         guard !isStopping(tab) else { return }   // 落盘窗口内重复下发会打断写入
         setStopping(tab, true)
@@ -9726,10 +7161,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let (msg, current) = withTab(tab) { () -> (String, String) in
             let m: String
             switch activeEngine {
-            case .mlx:       m = "Model directory path, or org/repo from the model library"
             case .splash:    m = "Hugging Face repository, in owner/repo form"
             case .mfluxible: m = "Built-in model key (e.g. qwen-image-2.1); downloaded on first start"
-            case .vmlx:      m = "Hugging Face repository in owner/repo form, or a local directory path"
             case .sdcpp:     m = "Path to a .gguf diffusion model (absolute, or file name in the current folder)"
             }
             return (m, currentModel)
@@ -9778,53 +7211,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagSplashDraftRevision:    cfg.draftRevision = v
         case kTagSplashWeights:          cfg.weights = v
         case kTagSplashCacheHistSpacing: cfg.cacheHistorySpacing = v
-        // ── MLX 专属（写入 cfg.mlx，与 Splash 那套完全隔离）
-        case kTagMlxPort:        cfg.mlx.port = v
-        case kTagMlxHost:        cfg.mlx.host = v
-        case kTagMlxCtx:         cfg.mlx.ctxSize = v
-        case kTagMlxKvQuant:     cfg.mlx.kvQuant = v
-        case kTagMlxPrefixDisk:  cfg.mlx.prefixCacheDisk = v
-        case kTagMlxPrefixMem:   cfg.mlx.prefixCacheMem = v
-        case kTagMlxPrefixEnt:   cfg.mlx.prefixCacheEntries = v
-        case kTagMlxResident:    cfg.mlx.maxResidentModels = v
-        case kTagMlxResidentMem: cfg.mlx.maxResidentMem = v
-        case kTagMlxIdle:        cfg.mlx.idleEvictSecs = v
-        case kTagMlxDrafter:     cfg.mlx.drafter = v
-        case kTagMlxVision:      cfg.mlx.noVision = (v == "off")
-        case kTagMlxMetrics:     cfg.mlx.metrics = (v == "on")
-        case kTagMlxMTP:         cfg.mlx.mtpMode = v
-        case kTagMlxPLD:         cfg.mlx.enablePLD = (v == "on")
-        // ── MLX 26.10.1 新增
-        case kTagMlxPleGpu:          cfg.mlx.pleGpu = (v == "on")
-        case kTagMlxOsReserveGib:    cfg.mlx.osReserveGib = v
-        case kTagMlxSkipMemPreflight: cfg.mlx.skipMemPreflight = (v == "off")
-        case kTagMlxNoPreventSleep:  cfg.mlx.noPreventSleep = (v == "off")
-        case kTagMlxMtpGreedyTail:   cfg.mlx.mtpGreedyTail = (v == "on")
-        case kTagMlxMtpDepth:        cfg.mlx.mtpDepth = v
-        case kTagMlxMaxMtpCtx:       cfg.mlx.maxMtpCtx = v
-        case kTagMlxDecodeAttnQuant: cfg.mlx.noDecodeAttnQuant = (v == "off")
-        case kTagMlxReasoningBudget: cfg.mlx.reasoningBudget = v
-        case kTagMlxEngine:          cfg.mlx.ggufEngine = v
-        case kTagMlxMlxGguf:         cfg.mlx.mlxGguf = (v == "on")
-        case kTagMlxDspark:          cfg.mlx.dspark = (v == "on")
-        case kTagMlxLanShare:        cfg.mlx.lanShare = v
-        case kTagMlxLanDiscover:     cfg.mlx.lanDiscover = (v == "on")
-        // ── mlx-serve 26.11.x 新增外露项："Load plugins" 对应 on → noPlugins=false
-        case kTagMlxNoPlugins:       cfg.mlx.noPlugins = (v == "off")
-        // ── mlx-serve 图像（媒体 DiT）专属外露项。--w8a8 是三态（""/"on"/"off"），
-        // choiceItems 直接给字面值；--ane-image 是布尔（"on"→true）；
-        // --ane-split / --max-concurrent 收档位值（都是封闭枚举里的白名单值，
-        // 自由文本入口的 0..1 / 正整数校验在 pickCustom 做）。
-        // 只有当前是图像模型时菜单才允许点（cap: .imageOnly + validateMenuItem 兜底），
-        // 所以这里不必再判分区 —— 能走到就说明是图像模型。
-        //
-        // 纪律：**给某个 tag 加了 choiceItems/boolItems 档位，就必须在这里登记 case** ——
-        // switch 的兜底分支会直接 return，漏登记不会编译报错，而是让用户的点击被
-        // 静默吞掉（不写 cfg、不 save、不提示重启），菜单上却仍显示可点。
-        case kTagMlxW8a8:            cfg.mlx.w8a8 = v
-        case kTagMlxAneImage:        cfg.mlx.aneImage = (v == "on")
-        case kTagMlxAneSplit:        cfg.mlx.aneSplit = v
-        case kTagMlxMaxConcurrent:   cfg.mlx.maxConcurrent = v
         // ── mfluxible（图像引擎，写入 cfg.mfluxible）。改 model/quantize/lora 任一项后
         // askRestart 会提示重启 —— LoRA/量化是启动时 bake 的，不重启不生效
         case kTagMfluxModel:      cfg.mfluxible.model = v
@@ -9891,33 +7277,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 print("[Splash-MLX] image engine switch: stopped old \(oldEngine.rawValue) — \(msg)")
             }
             cfg.imageEngine = (v == "sdcpp") ? .sdcpp : .mfluxible
-        // ── vMLX（写入 cfg.vmlx，与上面两套完全隔离）
-        case kTagVmlxPort:            cfg.vmlx.port = v
-        case kTagVmlxHost:            cfg.vmlx.host = v
-        // 自由文本（API Key / 草稿模型路径）：菜单里只有 "Set / change…" 与 "Clear" 两个
-        // 入口，实际值由 askString 在 setVmlx* 里写，action 直接指向 self，**不经过 pickValue**。
-        // 这两个 case 是防御性映射（当前不可达）：保留它们，将来若有人把 tag 挂到
-        // pickValue 上也不会静默丢值（default 分支是 `return`，无声无息）。
-        case kTagVmlxApiKey:          cfg.vmlx.apiKey = v
-        case kTagVmlxSpecModel:       cfg.vmlx.speculativeModel = v
-        case kTagVmlxMaxNumSeqs:      cfg.vmlx.maxNumSeqs = v
-        case kTagVmlxContinuousBatch: cfg.vmlx.continuousBatching = (v == "on")
-        case kTagVmlxPrefixCache:     cfg.vmlx.enablePrefixCache = (v == "on")
-        case kTagVmlxEnableThinking:  cfg.vmlx.defaultEnableThinking = v
-        case kTagVmlxTemperature:     cfg.vmlx.defaultTemperature = v
-        case kTagVmlxLogLevel:        cfg.vmlx.logLevel = v
-        // 实测最优默认值旋钮（textOnly / disableNativeMtp 是生死项，见 VmlxConfig 注释）
-        case kTagVmlxTextOnly:         cfg.vmlx.textOnly = (v == "on")
-        case kTagVmlxDisableNativeMtp: cfg.vmlx.disableNativeMtp = (v == "on")
-        case kTagVmlxNoBundledDflash2: cfg.vmlx.noBundledDflash2 = (v == "on")
-        case kTagVmlxCacheMemoryMb:    cfg.vmlx.cacheMemoryMb = v
-        case kTagVmlxSsmStateCacheSize: cfg.vmlx.ssmStateCacheSize = v
-        case kTagVmlxKvQuant:          cfg.vmlx.kvCacheQuantization = v
-        case kTagVmlxUsePagedCache:    cfg.vmlx.usePagedCache = (v == "on")
-        case kTagVmlxBlockDiskMaxGb:   cfg.vmlx.blockDiskCacheMaxGb = v
-        case kTagVmlxMaxTokens:        cfg.vmlx.maxTokens = v
-        case kTagVmlxMaxPromptTokens:  cfg.vmlx.maxPromptTokens = v
-        case kTagVmlxNoJit:            cfg.vmlx.noJit = (v == "on")
         default: return
         }
         cfg.save()
@@ -9987,7 +7346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             cfg.draftRevision = v
         case kTagSplashCacheHistSpacing:
             // parse_cache_history_spacing：token 数，4K..MAX_CONTEXT（K = 1024），菜单档位写 "4K"
-            // 也合法；这里归一成整数（与 mlx ctxSize 同一口径），并校验下限 4096。
+            // 也合法；这里归一成整数，并校验下限 4096。
             guard let tokens = parseContextTokens(v), let n = Int(tokens), n >= 4096 else {
                 alert(title: "Invalid cache history spacing",
                       message: "Expected a token count of at least 4K (4096), e.g. 4K / 8K / 16K / 32768.\n\n"
@@ -9995,82 +7354,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return
             }
             cfg.cacheHistorySpacing = v
-        // ── MLX 26.10.1 新增的 free-text 入口
-        case kTagMlxOsReserveGib:    cfg.mlx.osReserveGib = v
-        case kTagMlxMtpDepth:        cfg.mlx.mtpDepth = v
-        case kTagMlxMaxMtpCtx:       cfg.mlx.maxMtpCtx = v
-        case kTagMlxReasoningBudget: cfg.mlx.reasoningBudget = v
-        case kTagMlxLanShare:        cfg.mlx.lanShare = v
-        // ── MLX 既有外露项的 free-text 入口。这 7 个 tag 的菜单里一直挂着 Custom… 入口
-        // （customLabel 非空），但 switch 里从来没有对应分支 —— 于是用户的输入被兜底分支
-        // **静默丢弃**：弹窗正常打开、点确定也"成功"了，config.json 却纹丝不动。
-        // kTagMlxKvQuant 更糟：它连 customSpec 都没有 case，弹窗的标题/提示/预填值全部
-        // 落到兜底的 "Custom context length"，等于先给用户一份误导性文案、再把输入丢掉。
-        // 现在逐个登记，并按引擎 --help 的取值约定**当场校验**：非法值拒收并说明原因，
-        // 绝不把会让引擎起不来的值写进配置（与 aneSplit / maxConcurrent 同一纪律）。
-        case kTagMlxCtx:
-            // --ctx-size <n> 收纯整数 token 数；菜单标签/文案允许写 96K、128K，
-            // 这里接受 K/M/G 后缀并归一成整数（与 choiceItems 存的 32768/65536 同一形态）
-            guard let n = parseContextTokens(v) else {
-                alert(title: "Invalid context size", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
-                return
-            }
-            cfg.mlx.ctxSize = n
-        case kTagMlxKvQuant:
-            // --kv-quant <mode> 是封闭枚举：off (default) / 4 / 8（affine group quantization）
-            let mode = v.trimmingCharacters(in: .whitespaces).lowercased()
-            guard ["off", "4", "8"].contains(mode) else {
-                alert(title: "Invalid KV-cache quantization", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
-                return
-            }
-            cfg.mlx.kvQuant = mode
-        case kTagMlxResident:
-            // --max-resident-models <n>（引擎默认 3）
-            guard let n = Int(v.trimmingCharacters(in: .whitespaces)), n > 0 else {
-                alert(title: "Invalid max resident models", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
-                return
-            }
-            cfg.mlx.maxResidentModels = String(n)
-        case kTagMlxPrefixMem:
-            // --prefix-cache-mem <n>{{KB,MB,GB}}（引擎默认 2GB）
-            guard let s = parseEngineSize(v) else {
-                alert(title: "Invalid prefix-cache memory budget", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
-                return
-            }
-            cfg.mlx.prefixCacheMem = s
-        case kTagMlxPrefixDisk:
-            // --prefix-cache-disk <n>{{KB,MB,GB}}，帮助原文明确 "0/off disables"
-            guard let s = parseEngineSize(v, allowZeroOrOff: true) else {
-                alert(title: "Invalid prefix-cache SSD tier", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
-                return
-            }
-            cfg.mlx.prefixCacheDisk = s
-        case kTagMlxPort:
-            // 与 Splash / mfluxible 端口同一校验纪律：非法值会让服务起不来、lsof 探测失效
-            guard let n = Int(v.trimmingCharacters(in: .whitespaces)), n >= 1, n <= 65535 else {
-                alert(title: "Invalid port", message: "Expected an integer between 1 and 65535, got \"\(v)\"")
-                return
-            }
-            cfg.mlx.port = String(n)
-        case kTagMlxHost:
-            // --host <ip>。不做 IP 格式校验：引擎也接受主机名，硬校验只会误杀合法值。
-            // 空值无需在这里挡 —— 函数开头的 guard 已经拦掉空输入（askString 返回值
-            // 也已 trim），与 kTagSplashHost 同一处理。
-            cfg.mlx.host = v
-        // ── 图像（媒体 DiT）专属项的 free-text 入口。当场校验，拒收非法值：
-        // 越界的份额/队列规模会让引擎要么放不下 ANE 副本、要么让请求无处排队。
-        case kTagMlxAneSplit:
-            guard let f = Double(v.trimmingCharacters(in: .whitespaces)), f >= 0, f <= 1 else {
-                alert(title: "Invalid ANE split", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
-                return
-            }
-            cfg.mlx.aneSplit = v.trimmingCharacters(in: .whitespaces)
-        case kTagMlxMaxConcurrent:
-            guard let n = Int(v.trimmingCharacters(in: .whitespaces)), n > 0 else {
-                alert(title: "Invalid max-concurrent", message: customSpec(tag).message + "\n\nGot \"\(v)\" — nothing was changed.")
-                return
-            }
-            cfg.mlx.maxConcurrent = String(n)
         // ── mfluxible（图像引擎）的 free-text 入口
         case kTagMfluxModel:      cfg.mfluxible.model = v
         case kTagMfluxLoraPaths:  cfg.mfluxible.loraPaths = v
@@ -10298,19 +7581,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagReasoningEffort: return ("Custom reasoning effort", "none / minimal / low / medium / high / xhigh / max", cfg.reasoningEffort)
         case kTagDraftModel:     return ("Custom draft model", "DFlash2 repo (owner/repo) or local directory", cfg.draftModel)
         case kTagRevision:       return ("Custom model revision", "branch / tag / commit hash", cfg.revision)
-        // ── MLX 专属
-        case kTagMlxPort:        return ("Custom port", "1-65535, e.g. 11235", cfg.mlx.port)
-        case kTagMlxHost:        return ("Custom bind address", "e.g. 0.0.0.0 / 127.0.0.1", cfg.mlx.host)
-        case kTagMlxCtx:         return ("Custom context size", "e.g. 32768 / 128K", cfg.mlx.ctxSize)
-        case kTagMlxKvQuant:     return ("Custom KV cache quantization", "off (default), 4, or 8 — affine group quantization bits", cfg.mlx.kvQuant)
-        case kTagMlxPrefixDisk:  return ("Custom prefix-cache SSD tier", "e.g. 10GB / 32GB", cfg.mlx.prefixCacheDisk)
-        case kTagMlxPrefixMem:   return ("Custom prefix-cache memory budget", "e.g. 4GB / 8GB", cfg.mlx.prefixCacheMem)
-        case kTagMlxPrefixEnt:   return ("Custom prefix-cache entries", "e.g. 64 / 128", cfg.mlx.prefixCacheEntries)
-        case kTagMlxResidentMem: return ("Custom total resident memory cap", "e.g. 64GB / 96GB", cfg.mlx.maxResidentMem)
-        case kTagMlxResident:    return ("Custom max resident models", "e.g. 2", cfg.mlx.maxResidentModels)
-        case kTagMlxIdle:        return ("Custom idle evict seconds", "e.g. 300", cfg.mlx.idleEvictSecs)
-        case kTagMlxDrafter:     return ("Custom drafter directory",
-                                         "Gemma 4 assistant or DFlash block-drafter folder", cfg.mlx.drafter)
         // ── Splash 1.2.x 新增
         case kTagSplashHost:     return ("Custom bind address", "e.g. 0.0.0.0 / 192.168.31.61", cfg.host)
         case kTagIdleRelease:    return ("Custom idle release", "seconds, or with s/m/h suffix (e.g. 45m); off = never release", cfg.idleRelease)
@@ -10331,15 +7601,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagSplashCacheHistSpacing: return ("Custom cache history spacing",
             "Token distance between the SSD cache's history points for earlier turns (engine default 8K, minimum 4K).\n\n"
             + "Smaller = less recompute after an edit, more writes. Needs --persistent-cache.", cfg.cacheHistorySpacing)
-        // ── MLX 26.10.1 新增
-        case kTagMlxOsReserveGib: return ("Custom OS free-RAM reserve", "GiB, e.g. 8; 0 turns it off", cfg.mlx.osReserveGib)
-        case kTagMlxMtpDepth:    return ("Custom MTP draft depth", "tokens per MTP round, e.g. 4", cfg.mlx.mtpDepth)
-        case kTagMlxMaxMtpCtx:   return ("Custom MTP context ceiling", "tokens, e.g. 65536; 0 = no ceiling", cfg.mlx.maxMtpCtx)
-        case kTagMlxReasoningBudget: return ("Custom reasoning budget", "max thinking tokens per request, e.g. 8192", cfg.mlx.reasoningBudget)
-        case kTagMlxLanShare:    return ("Custom LAN share list", "all, or model ids separated by commas", cfg.mlx.lanShare)
-        // ── 图像（媒体 DiT）专属
-        case kTagMlxAneSplit:    return ("Custom ANE split share", "Fraction of the media MLP forced onto the Neural Engine, 0..1 (e.g. 0.5)", cfg.mlx.aneSplit)
-        case kTagMlxMaxConcurrent: return ("Custom max-concurrent", "Request queue size, positive integer (engine default 1; waiters = n + 32)", cfg.mlx.maxConcurrent)
         // ── mfluxible（图像引擎）
         case kTagMfluxModel:      return ("Custom model key", "built-in key, e.g. qwen-image-2.1 / flux-dev", cfg.mfluxible.model)
         case kTagMfluxLoraPaths:  return ("LoRA paths", "local .safetensors files, comma-separated", cfg.mfluxible.loraPaths)
@@ -10507,7 +7768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    /// 解析 mlx-serve 的**尺寸型**参数：`<n>{{KB,MB,GB}}`（引擎 --help 的原文约定，
+    /// 解析**尺寸型**参数：`<n>{{KB,MB,GB}}`（引擎 --help 的原文约定，
     /// 用于 --prefix-cache-mem / --prefix-cache-disk / --max-resident-mem）。
     ///
     /// 返回规范化后的字符串（大写单位、去掉多余空白），非法返回 nil 由调用方拒收。
@@ -10563,31 +7824,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func clearAPIKey() { cfg.apiKey = ""; cfg.save(); askRestart("API key cleared", tab: .chat) }
-
-    // ── vMLX 的自由文本项（API Key / 草稿模型）。与上面 splash 的两个 action 平行，
-    //    各自写各自的配置字段，互不影响。
-    @objc func setVmlxAPIKey() {
-        guard let v = askString(title: "vMLX API Key",
-                                message: "Leave empty for no auth. When set, clients must send Authorization: Bearer <key>",
-                                defaultValue: cfg.vmlx.apiKey) else { return }
-        cfg.vmlx.apiKey = v; cfg.save(); askRestart("vMLX API key updated", tab: .chat)
-    }
-
-    @objc func clearVmlxAPIKey() {
-        cfg.vmlx.apiKey = ""; cfg.save(); askRestart("vMLX API key cleared", tab: .chat)
-    }
-
-    @objc func setVmlxSpecModel() {
-        guard let v = askString(title: "Speculative model",
-                                message: "Absolute path or org/repo of a draft model. Leave empty to keep using the pack's native MTP head.",
-                                defaultValue: cfg.vmlx.speculativeModel) else { return }
-        cfg.vmlx.speculativeModel = v; cfg.save(); askRestart("vMLX speculative model updated", tab: .chat)
-    }
-
-    @objc func clearVmlxSpecModel() {
-        cfg.vmlx.speculativeModel = ""; cfg.save()
-        askRestart("vMLX speculative model cleared (native MTP)", tab: .chat)
-    }
 
     @objc func setHost() {
         guard let v = askString(title: "Allowed host",
@@ -10676,20 +7912,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let model = withTab(tab) { currentModel }
             let pid = Service.recordedPID(s).map(String.init) ?? "none"
             let ver = Service.runningVersion(s) ?? Service.installedVersion(s) ?? "—"
-            var line = "\(tab.displayName): \(s.engine.displayName) \(ver) · \(model) · pid \(pid) · :\(s.port)"
-            // mlx 侧补一句 os-reserve-gib 的实际生效情况：注入在 argv 层，
-            // 不体现在任何配置展示里，About 是用户排查"为什么内存被多留了 20G"的
-            // 第一入口，所以在这里说清。
-            if s.engine == .mlx,
-               let note = osReserveNote(cfg: cfg, tab: tab, engine: s.engine) {
-                line += "\n    " + note.replacingOccurrences(of: "note:      ", with: "")
-            }
+            let line = "\(tab.displayName): \(s.engine.displayName) \(ver) · \(model) · pid \(pid) · :\(s.port)"
             return line
         }.joined(separator: "\n")
         let alert = NSAlert()
         alert.messageText = "Splash-MLX \(appVer)"
         alert.informativeText = """
-        Menu-bar controller for local Splash / MLX / Mfluxible engines
+        Menu-bar controller for local Splash / Mfluxible engines
 
         \(lines)
 
@@ -10847,41 +8076,6 @@ private func cliTabSelector(_ argv: [String]) -> Tab? {
     return nil
 }
 
-/// `--os-reserve-gib` 的标注行（方案B 的必要缓解）。
-///
-/// 注入发生在 `Service.start` 拼 argv 的那一层，**不在 `serveArguments` 里**
-/// （为了保住三处冻结指纹）。于是 `--status` / About / `--engine-flags` 显示的
-/// args 与实际 spawn 的 argv 会不一致 —— 必须显式说清，否则用户看不到这个 flag
-/// 就会误以为没生效、或以为配置丢了。
-///
-/// 返回 nil 表示无需标注（非 mlx 引擎，或该引擎根本不会有注入）。
-/// `peerOccupied` 由调用方给：CLI 里就是"另一个 slot 是否在跑/将跑"。
-private func osReserveNote(cfg: Config, engine: Engine, peerOccupied: Bool) -> String? {
-    guard engine == .mlx else { return nil }
-    let user = cfg.mlx.osReserveGib.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !user.isEmpty {
-        // 用户显式设过：serveArguments 已含该 flag，上面 args 里就能看到，无需补注
-        return nil
-    }
-    if peerOccupied && Service.flagAvailable("--os-reserve-gib") {
-        return "note:      双引擎并行，运行时注入 --os-reserve-gib "
-             + MemoryPreflight.kAutoOsReserveGiB + "（不在上面 serveArguments 中）"
-    }
-    // 单引擎：不注入，引擎用自身默认（1/8 RAM、封顶 8 GB）。说明一下免得用户以为漏了。
-    return "note:      单引擎运行，未注入 --os-reserve-gib（引擎默认 1/8 RAM、封顶 8 GB）"
-}
-
-/// 便捷重载：按**指定 slot 的对侧**实际占用推断。
-///
-/// 对侧必须由传入的 tab 决定，**不能读 cfg.activeTab**：CLI `--status` 会为两个 slot
-/// 各调一次 printSlotStatus，而 activeTab 只指向其中一侧 —— 用它会算错对侧
-/// （打印 Image 块时可能把 Image 自己当成对侧），标注就变成假的。
-private func osReserveNote(cfg: Config, tab: Tab, engine: Engine) -> String? {
-    let peerSlot = slot(cfg, tab == .chat ? .image : .chat)
-    let occupied = Service.managed(peerSlot) || Service.status(peerSlot).up
-    return osReserveNote(cfg: cfg, engine: engine, peerOccupied: occupied)
-}
-
 /// 打印一个 slot 的完整状态块。CLI `--status` 要同时报两侧，所以这段逻辑
 /// 必须是 per-slot 的、且不依赖全局量 —— 所有探测都显式传入 `s`。
 private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
@@ -10899,7 +8093,7 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
     print("port:      \(s.port)")
     print("pidfile:   \(s.pidURL.path)")
     // pid 归属：切换 Chat 引擎后 pidfile 可能还记着上一个引擎的 pid。直接印数字会误导
-    // （实测出现过「engine 写着 vMLX、pid 却是 splash 的 52012」），所以显式标注来源。
+    // （实测出现过「engine 写着 splash、pid 却是别的引擎」），所以显式标注来源。
     if let e = Service.recordedEntry(s) {
         // 归属本引擎时不加后缀；记着别家引擎时明确标出，避免用户以为那是自己的进程
         let tag = e.engine.map { $0 == s.engine ? "" : " ← stale, belongs to \($0.displayName)" }
@@ -10912,9 +8106,6 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
     // 函数体 `switch engine` 读的是全局镜像，切过去才能拿到正确那一侧的 argv
     let args = Service.withSlotContext(s, cfg) { cfg.serveArguments }
     print("args:      \(args.joined(separator: " "))")
-    // 方案B 的代价必须显式缓解：os-reserve-gib 在 argv 层注入，不在 serveArguments 里，
-    // 所以上面这行 args 看不到它。补一行标注，否则用户会误以为没生效。
-    if let note = osReserveNote(cfg: cfg, tab: s.tab, engine: s.engine) { print("           \(note)") }
     let state = Service.paused(s) ? "paused"
               : (st.up ? (Service.managed(s) ? "running (managed)" : "running (external)") : "stopped")
     print("state:     \(state)")
@@ -10944,18 +8135,8 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
                        : "\(cfg.sdcpp.steps) steps"
             print(String(format: "image:     %@ · %@ · cfg %@ · memory %.1f GB",
                          name, preset, cfg.sdcpp.cfgScale, st.residentGB))
-        } else if s.engine == .mlx {
-            if st.metricsAvailable {
-                // 注意：CLI 每次都是新进程，没有上一次采样做基线，
-                // 所以速率这里永远是 idle —— 要看真实速率得用菜单栏（它有常驻状态）。
-                let sp = st.tps > 0 ? String(format: "%.1f tok/s", st.tps) : "idle"
-                print(String(format: "speed:     %@ · GPU %.0f%% · memory %.1f GB · %d running",
-                             sp, st.gpuPct, st.residentGB, st.reqRunning))
-            } else {
-                print("metrics:   unavailable — model not loaded yet?")
-            }
         } else {
-            // 与 speedLineText() 同一规则：accept < 0 是 vmlx 的「无投机解码」哨兵，
+            // 与 speedLineText() 同一规则：accept < 0 是「无投机解码」哨兵，
             // 省略该段，免得 --status 打出 "accept -100.0%"。
             if st.accept < 0 {
                 print(String(format: "speed:     %.1f tok/s · memory %.1f GB",
@@ -11162,10 +8343,10 @@ func runCLI(_ argv: [String]) -> Bool {
                 // 与菜单扫描同一判定：进快照判包类型，图像扩散包不标记进 hf 集合
                 let entryDir = hfHubDir.appendingPathComponent(e)
                 if isDiffusionHFCacheEntry(entryDir) { continue }
-                // 与菜单第 2 步逐条对齐（单一真相）：vmlx 原生包 / 草稿头 / 快照载荷判定。
-                // 这里用文件作用域的 isVmlxNativePackageDir / hfCacheSnapshotDir —— 菜单侧
+                // 与菜单第 2 步逐条对齐（单一真相）：JANG 原生包 / 草稿头 / 快照载荷判定。
+                // 这里用文件作用域的 isJangNativePackageDir / hfCacheSnapshotDir —— 菜单侧
                 // 的同名 AppDelegate 方法只是它们的薄包装，两侧判定完全同源。
-                if let snap = hfCacheSnapshotDir(entryDir), isVmlxNativePackageDir(snap) { continue }
+                if let snap = hfCacheSnapshotDir(entryDir), isJangNativePackageDir(snap) { continue }
                 if isDraftHeadEntryName(n) { continue }
                 if let snap = hfCacheSnapshotDir(entryDir),
                    !isServableSplashPackage(at: snap, entryName: n) { continue }
@@ -11218,38 +8399,6 @@ func runCLI(_ argv: [String]) -> Bool {
                 print("  [\(m == configured ? "cfg " : "list")] \(m)")
             }
             if !list.contains(configured), !configured.isEmpty {
-                print("  [cfg ] \(configured)  (custom/未下载)")
-            }
-        } else if activeEngine == .mlx {
-            // MLX 的清单来自 `mlx-serve list`，拿 Splash 的 App/HF 目录去比对毫无意义
-            // （那样每一条都会被标成 cfg）。这里改成区分"库里的"和"配置里手填的"。
-            // **按分区分两段列出**，与 modelItems 的分组渲染同源（同一份 ModelEntry 清单），
-            // 便于验证 TYPE=image 的包确实归入 Image 段而非被过滤掉。
-            print("  (source: `mlx-serve list` 的 TYPE 列；无 TYPE 的老输出退回包 marker 判定，")
-            print("           `list` 完全失败才退回扫模型目录)")
-            let configured = app.cfg.mlx.model
-            let entries = app.installedModels()
-            func dumpGroup(_ title: String, _ kind: ModelKind) {
-                let group = entries.filter { $0.kind == kind }
-                print("  \(title):")
-                if group.isEmpty { print("    (none)") }
-                for e in group {
-                    // badge 追加在名字后（判不出来时为空串，输出与改动前逐字节相同）。
-                    // `cfg` 标记的比对仍用纯名字 —— badge 只是展示，不参与任何判定。
-                    let b = packBadge(mlxPackageDir(e.name))
-                    print("    [\(e.name == configured ? "cfg " : "list")] \(e.name)\(b.isEmpty ? "" : "  —  \(b)")")
-                }
-            }
-            dumpGroup("Chat models ", .chat)
-            dumpGroup("Image models", .image)
-            // 引擎报告但两个 LLM 引擎都服务不了的类型（embedding/vision/audio/text）：
-            // 显式列出来，让 --models 成为完整的诊断视图（菜单里它们是丢掉的）。
-            let other = entries.filter { $0.kind == .other }
-            if !other.isEmpty {
-                print("  Skipped (not chat/image):")
-                for e in other { print("    [list] \(e.name)") }
-            }
-            if !entries.contains(where: { $0.name == configured }), !configured.isEmpty {
                 print("  [cfg ] \(configured)  (custom/未下载)")
             }
         } else {
@@ -11350,19 +8499,15 @@ func runCLI(_ argv: [String]) -> Bool {
         case .mfluxible, .sdcpp:
             print("--rate 不适用于图像引擎（\(activeEngine.displayName)）：无 tok/s 指标，状态请看 --status 的 image 行")
             return true
-        case .splash, .mlx, .vmlx:
+        case .splash:
             break
         }
         // 调试验证用：在**单个进程**里跑真实的 status() 轮询，并同时发一次生成，
         // 打印每次算出的 tps。菜单栏的速率逻辑必须跨调用才有基线，
-        // 单次 --status 永远测不出来（那是新进程、没有 lastMLXSample）。
+        // 单次 --status 永远测不出来（那是新进程、没有采样基线）。
         print("polling Service.status() while a generation runs…")
         DispatchQueue.global().async {
-            // 用当前引擎真实的模型名：MLX 的 API 只认不带 org 的仓库名，
-            // Splash 认完整的 owner/repo。原来硬编码 MLX 的名字，切到 Splash 就必然被拒。
-            let apiModel = activeEngine == .mlx
-                ? String(cfg.mlx.model.split(separator: "/").last ?? "")
-                : cfg.model
+            let apiModel = cfg.model
             let body = "{\"model\":\"" + apiModel + "\",\"messages\":[{\"role\":\"user\",\"content\":\"Count from 1 to 40.\"}],\"max_tokens\":60}"
             _ = run("/usr/bin/curl", ["-s", "--noproxy", "*", "--max-time", "120",
                                       "-X", "POST", "-H", "Content-Type: application/json",
@@ -11371,7 +8516,7 @@ func runCLI(_ argv: [String]) -> Bool {
         for i in 0..<10 {
             let s = Service.status()
             print(String(format: "  t=%2ds  metrics=%@  tps=%6.1f  stale=%3.0f  state=%@",
-                         i * 2, s.metricsAvailable ? "yes" : "no", s.tps, s.tpsStaleSeconds,
+                         i * 2, s.metricsAvailable ? "yes" : "no", s.tps,
                          s.up ? "up" : "down"))
             Thread.sleep(forTimeInterval: 2)
         }
@@ -11383,8 +8528,7 @@ func runCLI(_ argv: [String]) -> Bool {
         print("probed:  \(Service.flagsProbed ? "ok" : "FAILED — assuming every flag is supported")")
         print("flags:   \(known.isEmpty ? "(none)" : known.joined(separator: " "))")
         // 逐项列出受门控的参数 —— 范围与顺序都取自 kGatedParams，
-        // 也就是菜单置灰 / serveArguments 过滤的同一张表
-        // 用当前引擎自己的那张门控表，否则 MLX 下会去查一堆 Splash 专属 flag。
+        // 也就是菜单置灰 / serveArguments 过滤的同一张表。
         // mfluxible 没有 serve-flag 语义（配置全走 env），LLM 门控表对它不适用 ——
         // 跳过逐项诊断，只说明配置方式，避免把一堆 ❌ 误报成"引擎不支持"
         if activeEngine == .mfluxible {
@@ -11418,25 +8562,11 @@ func runCLI(_ argv: [String]) -> Bool {
             print("  max-ram:         \(sd.maxRam.isEmpty ? "(not set — engine decides)" : sd.maxRam + " GiB")")
             print("  vae tiling:      \(sd.vaeTiling ? "on (256x256 tiles)" : "off")")
         } else {
-            for p in (activeEngine == .mlx ? kMlxGatedParams : kGatedParams) {
+            for p in kGatedParams {
                 print("  \(Service.flagAvailable(p.flag) ? "✅" : "❌") \(p.flag)")
             }
         }
-        // 模型包自带部件 / 分区（第二道门）：和菜单置灰、serveArguments 拼装同一套探测
-        if activeEngine == .mlx {
-            let path = cfg.mlx.resolvedModelPath
-            let caps = modelCaps(path)
-            print("model:   \(path.isEmpty ? "(none / on-demand)" : path)")
-            // 分区决定 chat / 图像两组参数各自是否可拼，是本次门控的总开关，必须显式报告
-            print("  \(caps.isImage ? "🖼" : "💬") partition: \(caps.isImage ? "image (media DiT) — chat-only flags are NOT passed" : "chat/completion — image-only flags are NOT passed")")
-            print("  \(caps.mtp ? "✅" : "❌") MTP head (mtp/ sidecar or *.mtp.* tensors)")
-            print("  \(caps.vision ? "✅" : "❌") vision tower")
-        }
         print("args:    \(cfg.serveArguments.joined(separator: " "))")
-        // 同 --status：os-reserve-gib 在 argv 层注入、不在 serveArguments 里，必须标注
-        if let note = osReserveNote(cfg: cfg, tab: selectedTab, engine: activeEngine) {
-            print("         \(note)")
-        }
     case "--version-of":
         // 调试验证用：把一条可执行文件路径喂给版本解析逻辑
         guard argv.count >= 3 else { print("usage: --version-of <path>"); return true }

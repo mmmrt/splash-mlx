@@ -59,7 +59,6 @@ trap "/bin/rm -rf '$LOCK'" EXIT INT TERM
 #
 # 引擎不止一层子进程，所以要**递归**杀整棵树：
 #   splash: /opt/homebrew/bin/splash(wrapper) → python server.py → engine/splash serve-native
-#   mlx-serve: 单进程（但保持同一套逻辑，不区分引擎）
 # 只杀一层（pkill -P）会漏掉孙进程，留下仍然占着端口的残留。
 descendants() {           # 递归收集某 pid 的全部后代，输出按"子在前、父在后"顺序便于逐个 TERM
   local parent=$1 child

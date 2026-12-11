@@ -14,7 +14,7 @@ Two tabs, each minding its own business, and **both can run at once**:
 
 | Tab | Engines | What they serve |
 |---|---|---|
-| **Chat** | [Splash](https://github.com/incoai/splash) · [mlx-serve](https://github.com/ddalcu/mlx-serve) · vMLX | text / multimodal chat, OpenAI-compatible |
+| **Chat** | [Splash](https://github.com/incoai/splash) | text / multimodal chat, OpenAI-compatible |
 | **Image** | [sd.cpp](https://github.com/leejet/stable-diffusion.cpp) · [mfluxible](https://github.com/wesbiggs/mfluxible) | text-to-image and image editing |
 
 Engines inside a tab are mutually exclusive — switching stops the old one. Chat and Image don't
@@ -24,8 +24,7 @@ The menu is roughly this:
 
 - **Engine** — switch engines. Affects this tab only.
 - **Model** — pick what to load. Only models already on this machine, no cloud catalogs, no phantom
-  entries. Model somewhere odd? Point at the folder in *Settings → Model folder*. There's always a
-  *Custom…* entry if you'd rather type it yourself.
+  entries. There's always a *Custom…* entry if you'd rather type it yourself.
 - **Start / Pause / Stop / Restart** — greyed out until they actually do something. Pause freezes the
   process: memory stays held, CPU goes quiet.
 - **Settings** — appears once it's running. Each engine only shows options it actually understands,
@@ -59,15 +58,12 @@ You'll also need at least one engine:
 ```bash
 brew install incoai/tap/splash
 
-brew tap ddalcu/mlx-serve https://github.com/ddalcu/mlx-serve && brew install mlx-serve
-
-# vMLX: no brew formula — binary lives at ~/.local/bin/vmlx
 # mfluxible: no formula either, a venv is enough
 python3.12 -m venv ~/.mfluxible/venv && ~/.mfluxible/venv/bin/pip install mfluxible
 # sd.cpp: unpack the release to /Applications/sd.cpp/
 ```
 
-It finds engines on PATH and in the usual homes: brew prefixes, `~/.local/bin`,
+It finds engines on PATH and in the usual homes: brew prefixes,
 `~/.mfluxible/venv/bin`, `/Applications/sd.cpp`.
 
 ## The temperature row
