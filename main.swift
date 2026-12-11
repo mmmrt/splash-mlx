@@ -477,6 +477,19 @@ enum Engine: String, Codable, CaseIterable {
         }
     }
 
+    /// 该引擎的可执行文件路径 —— 与全局 `engineBin`、`EngineSlot.bin` 同一套映射。
+    ///
+    /// **存在的理由**：`serveFlags()` 这类会被后台队列与主线程同时调用的探测，
+    /// 必须按「调用时快照下来的 engine」取路径，不能读全局 `engineBin`
+    /// （后者在 `withSlotContext` 期间会被后台改写）。按 engine 自身取值天然无竞态。
+    var bin: String {
+        switch self {
+        case .splash:    return kSplashBin
+        case .mfluxible: return kMfluxibleBin
+        case .sdcpp:     return kSdCppBin
+        }
+    }
+
     /// 已安装版本查询的参数。splash/mfluxible 都接受 --version（输出格式各异）。
     /// sd-server 的 `--version` 退出码 0，输出
     /// "stable-diffusion.cpp version unknown, commit <hash>" —— 版本号字段是 unknown，
@@ -1186,8 +1199,21 @@ private var engineLogErrPath: String { activeEngine == .mfluxible ? mfluxibleLog
 /// 用户只会看到服务用默认值起来了，永远不知道自己填的数被忽略了。
 /// 追加而非重写：start() 里 createFile 已经先做过一次截断，这里必须用
 /// FileHandle 定位到末尾，否则会把引擎刚写的启动输出抹掉。
-private func appendEngineLog(_ line: String) {
-    let path = engineLogErrPath
+///
+/// `for:` 传 `EngineSlot` 时按该 slot 的引擎与端口选文件；不传则走全局
+/// `engineLogErrPath`（调用方都在 `start()` 或已切好上下文的路径里）。
+private func appendEngineLog(_ line: String, for slot: EngineSlot? = nil) {
+    // 传 slot 时按**该 slot** 的引擎与端口决定文件：stop() / clearStalePidFile() /
+    // warnIfImageModelIncompatible() 都不在 withSlotContext 里，读全局
+    // engineLogErrPath 会把「停 Image」的诊断写进 Chat 的日志。
+    let path: String
+    if let slot {
+        path = slot.engine == .mfluxible
+            ? homeURL().appendingPathComponent(".mfluxible/logs/mfluxible-\(slot.port).log").path
+            : logErrPath
+    } else {
+        path = engineLogErrPath
+    }
     let fm = FileManager.default
     try? fm.createDirectory(at: URL(fileURLWithPath: path).deletingLastPathComponent(),
                             withIntermediateDirectories: true)
@@ -1761,7 +1787,10 @@ enum MfluxibleCompat {
         p.environment = env
         let outPipe = Pipe()
         p.standardOutput = outPipe
-        p.standardError = Pipe()
+        // stderr 不读，绝不能接 Pipe：管道缓冲满了（实测 64KB）子进程就会阻塞在
+        // write 上，而父进程正等 stdout EOF —— 双方互等，永久死锁。
+        // 这里只解析 stdout，丢掉 stderr 是正确语义。
+        p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return [] }
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
@@ -1999,7 +2028,8 @@ enum MfluxibleCompat {
         p.environment = env
         let outPipe = Pipe()
         p.standardOutput = outPipe
-        p.standardError = Pipe()
+        // 同上：stderr 从不读，接 Pipe 会在子进程写满 64KB 缓冲时死锁。
+        p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return (nil, nil) }
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
@@ -3133,9 +3163,39 @@ private func run(_ exe: String, _ args: [String]) -> (status: Int32, out: String
     p.standardOutput = outPipe
     p.standardError = errPipe
     do { try p.run() } catch { return (-1, "", error.localizedDescription) }
-    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    // 两个管道必须并发读：串行「先读完 stdout 再读 stderr」在子进程
+    // 往 stderr 写超过管道缓冲（实测 64KB）时会互相等待而死锁 ——
+    // 本函数在主线程被调用（buildMenu → runningVersion → lsof），
+    // 一旦死锁整个菜单栏冻结。
+    //
+    // 两条读取各自把结果写进独立的「盒子」，而不是直接写函数内的 var：
+    // 闭包捕获的 var 在 Swift 6 严格并发下会被判定为跨域可变捕获而报错，
+    // 用 final class 盒子 + NSLock 让写入变成对引用类型成员的受锁访问，
+    // 语义明确、Swift 5/6 下都成立（group.wait() 本身已提供 happens-before，
+    // 这里的锁是给编译器与将来的严格并发检查用的保险）。
+    final class ReadBox {
+        private let lock = NSLock()
+        private var value = Data()
+        func set(_ d: Data) { lock.lock(); value = d; lock.unlock() }
+        var get: Data { lock.lock(); defer { lock.unlock() }; return value }
+    }
+    let outBox = ReadBox()
+    let errBox = ReadBox()
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .utility).async {
+        outBox.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+        group.leave()
+    }
+    group.enter()
+    DispatchQueue.global(qos: .utility).async {
+        errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+        group.leave()
+    }
+    group.wait()
     p.waitUntilExit()
+    let outData = outBox.get
+    let errData = errBox.get
     return (p.terminationStatus,
             String(data: outData, encoding: .utf8) ?? "",
             String(data: errData, encoding: .utf8) ?? "")
@@ -3266,6 +3326,18 @@ enum Service {
     /// 运行中版本，单份缓存在 chat pid 与 image pid 之间来回失效 —— 每次重建菜单都要
     /// spawn 两个 `lsof`（秒级轮询下每秒两个进程，正是"起进程才是开销大头"那个坑）。
     /// `installedCache` 按引擎分键同理（见其定义处）。
+    /// 下面这 6 个探测缓存**同时被主线程与后台队列访问**（`buildMenu` 在主线程查
+    /// 运行版本，`refresh()` 在后台队列探两侧状态），而 `Set` / `Dictionary` 的
+    /// 并发读写不是原子操作 —— 扩容时另一个线程读到半搬移的桶指针就会 SIGSEGV。
+    /// 一把锁足够：这些临界区全是「取一个键 / 存一个键」，纳秒级，没有争抢成本。
+    ///
+    /// **持锁纪律（NSLock 不可重入，违反即死锁）**：本锁只包**单行字典读写**，
+    /// 绝不在持锁期间调用任何其它需要本锁的函数。`invalidateCachesIfEngineChanged()`
+    /// 自己管锁，所以调用它的 `runningVersion` / `installedVersion` / `serveFlags`
+    /// 都必须**在调用之前不持锁**（三处均满足：调用点都在函数第一行）。
+    /// `run()` 会 spawn 子进程、耗时上百毫秒，一律在锁外调用。
+    private static let cacheLock = NSLock()
+
     private static var versionCache: [pid_t: String?] = [:]
     private static var installedCache: [Engine: String] = [:]
 
@@ -3517,7 +3589,7 @@ enum Service {
         if let cur = recordedPID(s), cur != pid { return false }
         try? FileManager.default.removeItem(at: s.pidURL)
         appendEngineLog("[Splash-MLX] cleared stale pidfile \(s.pidURL.lastPathComponent): "
-            + "pid \(pid) — \(reason)")
+            + "pid \(pid) — \(reason)", for: s)
         return true
     }
 
@@ -3606,13 +3678,19 @@ enum Service {
         // 归属校验：pidfile 里若是另一个引擎的 pid（切换引擎后遗留），它的版本号
         // 不是本引擎的 —— 不校验就会把别的引擎的版本号安到它头上。
         guard pidBelongsToSlot(s), let pid = recordedPID(s), isAlive(pid) else { return nil }
-        if let cached = versionCache[pid] { return cached }
+        // 锁内只取缓存值，锁外再 spawn lsof —— 探针要上百毫秒，绝不能持锁跑。
+        cacheLock.lock()
+        let hit = versionCache[pid]
+        cacheLock.unlock()
+        if let cached = hit { return cached }
         let r = run("/usr/sbin/lsof", ["-p", String(pid), "-a", "-d", "txt", "-Fn"])
         var found: String?
         for line in r.out.split(separator: "\n") where line.hasPrefix("n") {
             if let v = versionFromPath(String(line.dropFirst())) { found = v; break }
         }
+        cacheLock.lock()
         versionCache[pid] = found
+        cacheLock.unlock()
         return found
     }
 
@@ -3708,16 +3786,24 @@ enum Service {
     static func installedVersion(_ s: EngineSlot) -> String? {
         let engine = s.engine
         invalidateCachesIfEngineChanged(engine)
-        if installedQueried[engine] == true { return installedCache[engine] }
-        installedQueried[engine] = true
+        // 先一次性在锁内判定「查过没 / 缓存值」，锁外再 spawn —— run() 要 0.3–1s，
+        // 持锁跑会把另一个 slot 的探测全堵死。解析结果先落局部变量，
+        // 最后一次性写回缓存：避免解析途中反复进出锁，也避免读到别人写了一半的状态。
+        cacheLock.lock()
+        let alreadyQueried = (installedQueried[engine] == true)
+        let cachedValue = installedCache[engine]
+        if !alreadyQueried { installedQueried[engine] = true }
+        cacheLock.unlock()
+        if alreadyQueried { return cachedValue }
         let r = run(s.bin, engine.versionArguments)
         let raw = (r.out + r.err).trimmingCharacters(in: .whitespacesAndNewlines)
+        var found: String?
         if r.status == 0 {
             switch engine {
             case .splash:
                 // "Splash 1.0.1" → 取最后一个 token
                 if let last = raw.split(separator: " ").last, last.contains(where: \.isNumber) {
-                    installedCache[engine] = String(last)
+                    found = String(last)
                 }
             case .mfluxible:
                 // 实测 0.9.3 输出单行 "mfluxible 0.9.3"：定位首 token 为 mfluxible 的行取第二个。
@@ -3725,7 +3811,7 @@ enum Service {
                 for line in raw.split(separator: "\n") {
                     let t = line.split(separator: " ")
                     if t.first == "mfluxible", t.count >= 2 {
-                        installedCache[engine] = String(t[1]); break
+                        found = String(t[1]); break
                     }
                 }
             case .sdcpp:
@@ -3735,13 +3821,17 @@ enum Service {
                 for line in raw.split(separator: "\n") {
                     let t = line.split(separator: " ")
                     if let i = t.firstIndex(of: "commit"), i + 1 < t.count {
-                        installedCache[engine] = String(t[i + 1]); break
+                        found = String(t[i + 1]); break
                     }
                 }
-                if installedCache[engine] == nil { installedCache[engine] = "git-unknown" }
+                if found == nil { found = "git-unknown" }
             }
         }
-        return installedCache[engine]
+        cacheLock.lock()
+        if let f = found { installedCache[engine] = f }
+        let result = installedCache[engine]
+        cacheLock.unlock()
+        return result
     }
 
     static func installedVersion() -> String? { installedVersion(activeSlot) }
@@ -3780,7 +3870,11 @@ enum Service {
     /// 没有这一步，用户装完支持 --max-cache-disk 的引擎还得重启 Splash-MLX
     /// 那一项才会从置灰变可用 —— 而"装上就自动可用"正是这里承诺的行为。
     private static func invalidateCachesIfEngineChanged(_ engine: Engine = activeEngine) {
+        // 指纹要读文件系统（符号链接 + mtime），放在锁外做，别让磁盘 IO 占着缓存锁。
         let fp = engineFingerprint(engine)
+        // 这一段不调用任何其它需要 cacheLock 的函数，可以一把锁包到底。
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
         if cachedFingerprint[engine] == fp { return }
         cachedFingerprint[engine] = fp
         serveFlagsCache[engine] = nil
@@ -3793,18 +3887,39 @@ enum Service {
     /// `<引擎> --help` 里出现的所有长选项名（形如 "--max-cache-disk"）。
     /// 按引擎缓存 —— 同样要 spawn 一个 Python。
     static func serveFlags() -> Set<String> {
-        invalidateCachesIfEngineChanged()
-        if let c = serveFlagsCache[activeEngine] { return c }
+        // **先在函数入口取一次 engine 快照，之后全程只用它**。
+        // 本函数会被后台队列（start() 的 serveArguments 探 flag）与主线程
+        // （buildMenu → flagsProbed）同时调用，而 withSlotContext 会在后台改写
+        // 全局 activeEngine。快照放在最前面，保证「失效哪个引擎的缓存」
+        // 「用哪个引擎的 bin/help」「按哪个键读写缓存」三者始终是同一个引擎。
+        let engine = activeEngine
+        // 注意：此行必须在**不持锁**时调用 —— invalidateCachesIfEngineChanged()
+        // 内部自己 lock()/unlock()，而 NSLock 不可重入，外面再持锁就会死锁。
+        // 显式传快照：不传的话它默认读全局 activeEngine，可能与上面的快照分叉。
+        invalidateCachesIfEngineChanged(engine)
+        cacheLock.lock()
+        let cached = serveFlagsCache[engine]
+        cacheLock.unlock()
+        if let c = cached { return c }
         // mfluxible 没有 serve-flag 语义（配置全走 env/TOML，argv 只有
         // --host/--port/--config/--reload/--version）：不 spawn --help，直接返回固定小集合。
         // 非空集 → flagsProbed=true，不会误报"问不到引擎"；LLM 专属 flag 查不到 → false，
         // 而 mfluxible 的菜单/拼装本来就不走 flag 门控，两边互不干扰。
-        if activeEngine == .mfluxible {
+        if engine == .mfluxible {
             let fixed: Set<String> = ["--host", "--port", "--config", "--reload", "--version"]
-            serveFlagsCache[activeEngine] = fixed
+            cacheLock.lock()
+            serveFlagsCache[engine] = fixed
+            cacheLock.unlock()
             return fixed
         }
-        let r = run(engineBin, activeEngine.helpArguments)
+        // run() 会 spawn 一个 Python（数百毫秒），必须在锁外执行。
+        // **一律用 L3869 快照的 `engine`，不再读全局 `activeEngine` / `engineBin`**：
+        // 本函数会被后台队列（start() 经 serveArguments 探 flag）与主线程
+        // （buildMenu → flagsProbed）同时调用，而 withSlotContext 会在后台改写
+        // 全局 activeEngine。若缓存键取快照、可执行文件/参数取全局，就会出现
+        // 「按 A 引擎的键存 B 引擎的 flags」这种查不到又清不掉的错配。
+        // `Engine.bin` 与 `helpArguments` 都按 engine 自身取值，天然无此问题。
+        let r = run(engine.bin, engine.helpArguments)
         let text = r.out + r.err
         var flags: Set<String> = []
         var i = text.startIndex
@@ -3813,7 +3928,9 @@ enum Service {
             if name.count >= 2 { flags.insert("--" + name) }
             i = rng.upperBound
         }
-        serveFlagsCache[activeEngine] = flags
+        cacheLock.lock()
+        serveFlagsCache[engine] = flags
+        cacheLock.unlock()
         return flags
     }
 
@@ -3969,6 +4086,12 @@ enum Service {
                    "HOME": homeURL().path]
         // Splash 的 `--api-key` 默认值就是 SPLASH_API_KEY 环境变量，所以用环境变量注入。
         if activeEngine == .splash, !cfg.apiKey.isEmpty { env["SPLASH_API_KEY"] = cfg.apiKey }
+        // 引擎自带机制：App 进程消失时引擎自行 SIGTERM 释放内存（见引擎 server.py 的
+        // `_stop_with()`，其 docstring 明说这是给桌面 App 用的）。不注入的话，
+        // App 被 SIGKILL 后几十 GB 权重要等到下次打开 App 才释放。
+        if activeEngine == .splash {
+            env["SPLASH_APP_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        }
         // mfluxible：配置全走环境变量（没有 serve flag），非空才注入。
         // LoRA 是启动时 bake 进模型的 —— 换模型/LoRA/量化必须重启进程才生效。
         if activeEngine == .mfluxible {
@@ -4085,7 +4208,7 @@ enum Service {
         return waitpid(pid, &status, WNOHANG) == pid
     }
 
-    /// 收割所有已退出但未回收的子进程。
+    /// 收割已退出但未回收的**托管引擎**子进程。
     ///
     /// 为什么必须有它：`spawnDetached` 用 posix_spawn 拉起的进程都是**本 App 的子进程**，
     /// 而 App 没有任何 SIGCHLD handler（也没设 `signal(SIGCHLD, SIG_IGN)`）。
@@ -4094,8 +4217,10 @@ enum Service {
     /// 路径上收了尸，**引擎自行崩溃**的路径没人管，于是僵尸就那么挂着。
     /// 实测见过：mfluxible 的日志里 "pid 26632 ... zombie, never reaped"。
     ///
-    /// 循环 `WNOHANG` 直到返回 ≤ 0：一次调用把所有攒着的都清掉，不留尾巴。
-    /// 返回收割了几个，仅用于日志/调试。
+    /// **只收已知 slot 的 pid，绝不用 `waitpid(-1)`**：`-1` 会连带收掉 `run()` 里
+    /// `Process()` 拉起的 lsof/ps/python —— 那些进程的退出码要交给
+    /// `Process.waitUntilExit()` 去取，被抢收后它会拿到 `ECHILD`、把真实退出码报成 0
+    /// （实测 120 次里丢 5 次、退出码 42 被报成 0）。
     ///
     /// **不设 `signal(SIGCHLD, SIG_IGN)`**：那会让内核自动回收（确实永不产生僵尸），
     /// 但同时让 `waitpid` 一律返回 `ECHILD`，`hasExited()` 里"判自己子进程死没死"
@@ -4103,9 +4228,10 @@ enum Service {
     /// 用显式收割换那点收益不值得。
     @discardableResult
     static func reapAllChildren() -> Int {
-        var status: Int32 = 0
         var n = 0
-        while waitpid(-1, &status, WNOHANG) > 0 { n += 1 }
+        for s in [slot(activeConfig, .chat), slot(activeConfig, .image)] {
+            if let p = recordedPID(s), reapChild(p) { n += 1 }
+        }
         return n
     }
 
@@ -4154,7 +4280,7 @@ enum Service {
                 waitExitOrKill(pid, grace: stopGraceSeconds(cfg: cfg, s))
             } else {
                 appendEngineLog("[Splash-MLX] not signalling pid \(pid) in "
-                    + "\(s.pidURL.lastPathComponent): \(pidStateReason(st, pid: pid))")
+                    + "\(s.pidURL.lastPathComponent): \(pidStateReason(st, pid: pid))", for: s)
                 try? FileManager.default.removeItem(at: s.pidURL)
             }
         }
@@ -4191,8 +4317,15 @@ enum Service {
         }
         // 最后统一收割一次：把此前因崩溃/端口清理留下的任何僵尸都收掉。
         // 这一步不依赖 killed 列表，纯粹是"父亲该干的事"。
-        reapAllChildren()
+        // 按 killed 列表逐个收：reapAllChildren() 是给 tick 兜底用的，
+        // 它只查 pidfile 里记着的 pid，而这里刚把 pidfile 删掉了 —— 用它会变空操作。
+        for p in killed { _ = reapChild(p) }
         try? FileManager.default.removeItem(at: s.pidURL)
+        // 端口基线随进程一起废弃：换引擎/换端口后旧基线没有意义，
+        // 若新引擎复用了同一端口号，首次采样会拿出一份陈旧的 Δ 算出垃圾速率。
+        cacheLock.lock()
+        lastSplashSample.removeValue(forKey: s.port)
+        cacheLock.unlock()
         return killed.isEmpty ? "nothing to stop" : "stopped pid=\(killed.map(String.init).joined(separator: ","))"
     }
 
@@ -4310,13 +4443,17 @@ enum Service {
             // 增量口径只反映"本次轮询间隔内"的解码速度，才是用户要的当前速率。
             if let curTokens = num(m["decode_output_tokens"]),
                let curWallMs  = num(m["decode_wall_ms"]) {
-                if let prev = lastSplashSample[sl.port] {
+                // 基线按端口分键，但主线程与后台队列会同时探同一端口 → 必须加锁。
+                cacheLock.lock()
+                let prev = lastSplashSample[sl.port]
+                lastSplashSample[sl.port] = (tokens: curTokens, wallMs: curWallMs)
+                cacheLock.unlock()
+                if let prev {
                     let dTokens = curTokens - prev.tokens
                     let dWallSec = (curWallMs - prev.wallMs) / 1000.0
                     // 引擎重启会让累计计数回退 → 差值为负，本窗口跳过（下次自然恢复）
                     if dTokens > 0, dWallSec > 0 { s.tps = dTokens / dWallSec }
                 }
-                lastSplashSample[sl.port] = (tokens: curTokens, wallMs: curWallMs)
             }
             // 增量算不出（首次采样 / 本窗口无解码）时退回累计均值，保证不空显
             if s.tps == 0, let d = num(m["decode_tokens_per_second"]) { s.tps = d }
@@ -4394,7 +4531,7 @@ struct MenuPolicy {
     var canPause: Bool { s.owned && s.isRunning && !s.starting && !s.stopping }
 
     /// 停止：有托管进程，或端口被外部进程占用（此时"停止"即清掉外部进程）。
-    /// 停机中置灰：落盘窗口（最长 46s）内重复下发启停会打断 SSD 缓存写入。
+    /// 停机中置灰：落盘窗口（最长 16s，见 stopGraceSeconds）内重复下发启停会打断 SSD 缓存写入。
     var canStop: Bool { (s.owned || s.isExternal) && !s.starting && !s.stopping }
 
     /// 重启：同停止。外部进程时等价于"接管后重启"
@@ -6385,7 +6522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard !isStopping(.chat) else { return }
         let s = slotFor(.chat)
         let needStop = Service.managed(s) || Service.status(s).up
-        // 停机可能等落盘窗口（最长 46s），不能卡主线程 ——
+        // 停机可能等落盘窗口（最长 16s，见 stopGraceSeconds），不能卡主线程 ——
         // **配置必须等旧服务停完再改**：否则等待期间 applyTab/端口探测/
         // 状态栏会提前切到新引擎，菜单显示与实际在跑的进程错乱。
         // 停机窗口用**旧 slot**的分档（此刻 cfg 尚未改动，直接传当前 slot 即可）。
@@ -6908,13 +7045,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let cfgNow = cfg
         DispatchQueue.global().async { [weak self] in
             // 只接管本 slot 的端口：另一个引擎占着它自己的端口，绝不能被连带杀掉
-            let killed = Service.pidsOnPort(s)
-            for p in killed { kill(p, SIGTERM) }
-            Thread.sleep(forTimeInterval: 1.5)
-            for p in Service.pidsOnPort(s) { kill(p, SIGKILL) }
-            try? FileManager.default.removeItem(at: s.pidURL)
+            // 接管本质 = 停掉占端口的进程再启动。直接复用 stop()：它已实现
+            // 整组 kill(-pid) + 按引擎分档等待(stopGraceSeconds 16/8/10s) + 收尸 + 端口兜底。
+            // 旧实现用手写 kill(pid)+sleep(1.5)：单 pid 打不到 serve-native，
+            // 且 1.5s 远短于引擎 _drain 窗口(最长 15s)，SIGKILL 会打断其 backend.close()，
+            // 使子引擎零信号孤儿化。
+            let stopMsg = Service.stop(cfg: cfgNow, s)
+            print("[Splash-MLX] [\(tab.displayName)] take-over: \(stopMsg)")
             let msg = Service.start(cfg: cfgNow, s)
-            print("[Splash-MLX] [\(tab.displayName)] take-over: killed external process(es) [\(killed.map(String.init).joined(separator: ","))]; \(msg)")
+            print("[Splash-MLX] [\(tab.displayName)] take-over: \(msg)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                 self?.setStarting(tab, false)
                 self?.refresh()
@@ -6974,7 +7113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         for t in Tab.allCases { setStopping(t, true) }
         rebuildMenu()
         let cfgNow = cfg
-        // 两个 slot 在主线程取好值：停机窗口可能长达 46s，期间配置不该再影响目标
+        // 两个 slot 在主线程取好值：停机窗口可能长达 16s，期间配置不该再影响目标
         let slots = Tab.allCases.map { slot(cfgNow, $0) }
         DispatchQueue.global().async {
             // 顺序停：先 Chat 再 Image。两侧各自走完整落盘窗口，互不干扰
@@ -7028,7 +7167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 而那条路径没有 sender —— 它重启的就是用户刚刚改动的那一侧。
     private func restartTab(_ tab: Tab) {
         followTab(tab)
-        // 两阶段过渡态：先"正在停止…"（落盘窗口最长 46s），停完再"loading model…"。
+        // 两阶段过渡态：先"正在停止…"（落盘窗口最长 16s），停完再"loading model…"。
         // 全程后台队列，主线程不阻塞；CLI 仍走 Service.restart 的同步合并路径。
         // 停机中收到重启请求（如改参数后的 askRestart）：不打断落盘，停完后用户再启。
         guard !isStopping(tab) else { refresh(); return }
@@ -7100,6 +7239,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 不打扰；`unknown`（venv 坏了探不到）更是绝不能拦 —— fail-open。
     @discardableResult
     private func warnIfImageModelIncompatible(_ selection: String) -> Bool {
+        // 本函数只服务 Image 页签，但**不在 withSlotContext 里** —— 当前激活的可能是 Chat，
+        // 此时全局 engineLogErrPath 指向 Chat 的日志。诊断必须落到 Image 自己的日志，
+        // 否则用户在 Image 页签改模型、却在 Chat 日志里找结论（或根本找不到）。
+        let sImage = slot(cfg, .image)
         // sd.cpp 不走 mfluxible 的 MODELS 表规则 —— 它接受任意 .gguf 路径。
         // 对它唯一的"体检"是文件是否存在，而 setCurrentModel 的 sdcpp 分支
         // 已经把文件名解析成绝对路径、pickCustom 那条路还会当场校验存在性。
@@ -7108,7 +7251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             let resolved = cfg.sdcpp.modelPath
             guard !resolved.isEmpty,
                   FileManager.default.fileExists(atPath: resolved) else {
-                appendEngineLog("[Splash-MLX] sd.cpp: diffusion model not found at \(resolved)")
+                appendEngineLog("[Splash-MLX] sd.cpp: diffusion model not found at \(resolved)", for: sImage)
                 let a = NSAlert()
                 a.messageText = "找不到这个扩散模型文件"
                 a.informativeText = resolved.isEmpty
@@ -7126,7 +7269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let verdict = MfluxibleCompat.check(selection, hfHub: hfHubDir)
         guard verdict.shouldWarn else { return false }
         // 结论同时落引擎日志：弹窗关掉之后仍可追溯，与 memory precheck 同一纪律。
-        appendEngineLog("[Splash-MLX] model compat: \(verdict.summary)")
+        appendEngineLog("[Splash-MLX] model compat: \(verdict.summary)", for: sImage)
         let a = NSAlert()
         a.messageText = "这个模型 mfluxible 加载不了"
         a.informativeText = verdict.detail.isEmpty ? verdict.summary : verdict.detail
