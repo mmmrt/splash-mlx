@@ -745,17 +745,22 @@ private let kTagCacheDir       = 42
 private let kTagOffline        = 43
 private let kTagAllowIdleSleep = 44
 /// Splash 1.3.x–1.7.1 新增（tag 从 65 起 —— 既有最大 59，60–64 预留，全局不重号；
-/// 99 已被 kInfoTag 占用，分配时跳过）。外露仅 3 项（原则 D），其余为"隐藏"项：
+/// 99 已被 kInfoTag 占用，分配时跳过）。其余为"隐藏"项：
 /// 不进菜单，但 tag/门控/字段/拼装全保留，手改 config.json 仍生效（原则 A）。
+///
+/// 外露 6 项（原则 D）：disable-ane / max-concurrent / thinking-budget，
+/// 以及后来补外露的三个「模型部件 RAM 缓存」配额（expert / ple / sparse-kv，
+/// 见 72–74）—— 那三项当初按"auto 即最优"判为隐藏，但用户的核心诉求是速度，
+/// 而 RAM 给够 = 不必从 SSD 流式读部件，属于可感知的提速逃生口，故外露。
 private let kTagSplashDisableAne       = 65   // --disable-ane（外露，ANE 反向开关）
 private let kTagSplashMaxConcurrent    = 66   // --max-concurrent-requests（外露）
 private let kTagSplashThinkingBudget   = 67   // --thinking-token-budget（外露）
 private let kTagSplashRecalibrateAne   = 69   // --recalibrate-ane（隐藏，与 --disable-ane 互斥）
 private let kTagSplashActivations      = 70   // --activations（隐藏，M5 上 auto 即最优）
 private let kTagSplashVerifyRows       = 71   // --verify-rows（隐藏）
-private let kTagSplashExpertMemory     = 72   // --expert-memory（隐藏，1.6.0 起 auto 为弹性）
-private let kTagSplashPleMemory        = 73   // --ple-memory（隐藏）
-private let kTagSplashSparseKvMemory   = 74   // --sparse-kv-memory（隐藏）
+private let kTagSplashExpertMemory     = 72   // --expert-memory（外露，1.6.0 起 auto 为弹性）
+private let kTagSplashPleMemory        = 73   // --ple-memory（外露）
+private let kTagSplashSparseKvMemory   = 74   // --sparse-kv-memory（外露）
 private let kTagSplashStateFormat      = 75   // --state-format（隐藏）
 private let kTagSplashCachedStates     = 76   // --cached-states（隐藏）
 private let kTagSplashMaxCacheWrites   = 77   // --max-cache-disk-writes（隐藏）
@@ -2741,14 +2746,15 @@ final class Config: Codable {
     /// --verify-rows（1.4.0，隐藏）：auto/all。auto 自适应 verify（MoE 解码 +13–38%），
     /// 代价是 greedy 输出跨 run 不稳定；all 是评测逃生门。
     var verifyRows: String = ""
-    /// --expert-memory（1.4.0，隐藏）：auto/SIZE/off。1.6.0 起 auto 为弹性专家存储
-    /// （随内存增长、按需归还），手动固定值反而丧失弹性。
+    /// --expert-memory（1.4.0；外露）：auto/SIZE/off。1.6.0 起 auto 为弹性专家存储
+    /// （随内存增长、按需归还），手动固定值反而丧失弹性 —— 所以默认留空（=auto），
+    /// 这一项是"内存吃紧时给专家存储划一条硬上限"的逃生口。
     var expertMemory: String = ""
-    /// --ple-memory（1.4.0，隐藏）：auto/SIZE/off。官方实测加大 PLE 缓存无收益，
-    /// 内存应留给专家存储；needs="ple_table"。
+    /// --ple-memory（1.4.0；外露）：auto/SIZE/off。官方实测加大 PLE 缓存无收益，
+    /// 内存应留给专家存储；needs="ple_table"。默认留空（=auto）。
     var pleMemory: String = ""
-    /// --sparse-kv-memory（1.4.0，隐藏）：块稀疏模型的 KV RAM 缓存（如 1200M），
-    /// auto 不低于 floor；needs="sparse_kv"，仅 Flash-Next 生效。
+    /// --sparse-kv-memory（1.4.0；外露）：块稀疏模型的 KV RAM 缓存（如 1200M），
+    /// auto 不低于 floor；needs="sparse_kv"，仅 Flash-Next 生效。默认留空（=auto）。
     var sparseKvMemory: String = ""
     /// --state-format（1.3.2，隐藏）：fp32/bf16。bf16 省一半状态，但 1.7.0 的
     /// --cached-states int8 已把缓存状态压得更小，收益重叠；保 fp32 计算精度。
@@ -6323,6 +6329,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                           ("bf16", "bf16 — about twice int8's memory, highest fidelity"),
                           ("nvfp4", "nvfp4 — Qwen4-35B-A3B only, the 4-bit KV it was trained with")],
                 customLabel: "", tag: kTagKvFormat, custom: false)),
+            // ── 三个「模型部件 RAM 缓存」配额（expert / ple / sparse-kv），紧跟 KV cache：
+            // 这一簇讲的同一件事 —— **哪些东西留在 RAM、哪些被挤到 SSD**。
+            //
+            // 为什么外露（原先按"auto 即最优"判为隐藏）：用户的核心诉求是速度，
+            // 而这三项决定拿多少 RAM 装专家 / PLE 表 / 块稀疏 KV。装得下就不必在
+            // 解码每一步把部件从 SSD 流式读回来，省掉的正是那段 I/O —— 这是可感知的。
+            //
+            // 但**默认一律留空**（= 不传 = 引擎 auto）：128 GB 这类机器上 auto 通常
+            // 已经是最优（弹性专家存储会自己吃满可用内存），这三项主要是内存吃紧时
+            // 的逃生口与微调，不是日常提速开关。说明行里把这点讲明白，避免用户
+            // 以为随手填个数就能变快。
+            //
+            // 值域 auto/SIZE/off 与 --max-memory 同形，故沿用同一套 preset + Custom… 结构。
+            gatedSubmenu("Expert memory  --expert-memory", tag: kTagSplashExpertMemory, items:
+                [disabled("RAM ceiling for the MoE expert store — experts that don't fit"),
+                 disabled("are streamed back from SSD, which costs decode time."),
+                 disabled("auto (default) is elastic: grows into free memory, gives it back."),
+                 .separator()]
+                + choiceItems(
+                    current: cfg.expertMemory,
+                    options: [("", "auto (default — elastic expert store)"),
+                              ("off", "off — load every expert into RAM (no SSD streaming)")],
+                    customLabel: "Custom… (e.g. 16G)", tag: kTagSplashExpertMemory)),
+            // PLE n-gram 表的 RAM 行缓存。官方实测：缓存从 256 MiB 加到 2 GiB
+            // 命中率并没有提高（"hit as often"），而同样这些 RAM 拿去扩专家存储
+            // 能让 24 GB 的机器解码快 11–23% —— 所以默认留给专家，这里只作逃生口。
+            gatedSubmenu("PLE memory  --ple-memory", tag: kTagSplashPleMemory, items:
+                [disabled("RAM row-cache for the PLE n-gram table (Qwen4's whole table ≈ 11.5 GB)."),
+                 disabled("auto (default) caches at most one 128K prompt's worth of rows."),
+                 disabled("Measured: a bigger cache did not hit more often — the RAM is"),
+                 disabled("better spent on the expert store. Leave it on auto."),
+                 .separator()]
+                + choiceItems(
+                    current: cfg.pleMemory,
+                    options: [("", "auto (default — sized to free memory)"),
+                              ("off", "off — keep the whole table resident in RAM")],
+                    customLabel: "Custom… (e.g. 2G)", tag: kTagSplashPleMemory)),
+            // 块稀疏模型的 KV 块 RAM 缓存。只对带 sparse-KV 分区的模型生效
+            // （needs="sparse_kv"，如 Flash-Next）；其它模型上传了也不生效，
+            // 但引擎不会报错，所以这里不额外置灰（没有现成的模型门可挂）。
+            gatedSubmenu("Sparse KV memory  --sparse-kv-memory", tag: kTagSplashSparseKvMemory, items:
+                [disabled("RAM cache for the KV blocks a block-sparse model reads from SSD."),
+                 disabled("Only applies to models with a sparse-KV partition (e.g. Flash-Next)."),
+                 disabled("auto (default) never drops below the engine's own floor."),
+                 .separator()]
+                + choiceItems(
+                    current: cfg.sparseKvMemory,
+                    options: [("", "auto (default — engine's floor or above)")],
+                    customLabel: "Custom… (e.g. 1200M)", tag: kTagSplashSparseKvMemory)),
             // 1.3.2 起默认 auto（免费空间 1/4，保底 10G、至多 32 GiB）；显式 0 才是关
             gatedSubmenu("Max cache disk  --max-cache-disk", tag: kTagCacheDisk, items: choiceItems(
                 current: cfg.maxCacheDisk,
@@ -7952,6 +8007,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagSplashDisableAne:     cfg.disableAne = (v == "off")
         case kTagSplashMaxConcurrent:  cfg.maxConcurrentRequests = v
         case kTagSplashThinkingBudget: cfg.thinkingTokenBudget = v
+        // ── 三个「模型部件 RAM 缓存」配额（expert / ple / sparse-kv）。
+        // 档位里的**空串是有效值**（= 不传 = 引擎 auto），必须原样写入：
+        // 与 kTagSdCppAttnType 同一教训 —— 若把空串当"没选"忽略掉，用户选回
+        // "auto (default)" 之后 config.json 里还留着旧的手填值，重启也清不掉。
+        // "off" 同样是有效档位（专家/PLE 表整份驻留 RAM），不在这里做语义判断。
+        case kTagSplashExpertMemory:   cfg.expertMemory = v
+        case kTagSplashPleMemory:      cfg.pleMemory = v
+        case kTagSplashSparseKvMemory: cfg.sparseKvMemory = v
         // ── Splash 1.7.4 / 1.7.5 新增 4 项（choiceItems 的档位值，含 "Engine default" 传来的空串；
         // 自由文本入口的校验在 pickCustom 做。**给某 tag 加了档位就必须在这里登记 case** ——
         // 兜底分支是 `return`，漏登记不会编译报错，只会让点击被静默吞掉）
@@ -8109,6 +8172,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagSplashHost:     cfg.host = v
         // ── Splash 1.3.x–1.7.1 新增外露项的 free-text 入口
         case kTagSplashThinkingBudget: cfg.thinkingTokenBudget = v
+        // ── 三个「模型部件 RAM 缓存」配额的 free-text 入口（auto / off / SIZE）。
+        // 必须当场校验并归一：这三项是 **RAM 配额**，写错不会有任何报错 ——
+        // 引擎只会按一个荒谬的上限跑（`16` 无单位、`16 GB` 带空格、`16g` 小写），
+        // 或者把可用内存吃穿。与 shutdownTimeout / maxRam 同一纪律：
+        // 宁可拒收并说清原因，也不写一个会让服务起不来或饿死系统的值。
+        case kTagSplashExpertMemory, kTagSplashPleMemory, kTagSplashSparseKvMemory:
+            guard let quota = parseSplashMemoryQuota(v) else {
+                alert(title: "Invalid memory quota",
+                      message: customSpec(tag).message
+                             + "\n\nGot \"\(v)\" — nothing was changed.")
+                return
+            }
+            // 与 sd.cpp 路径型字段同一写法：tag → 字段的分发用 if-else 链，
+            // 不套第二层 switch（外层 switch 已经按 tag 分过一轮，再嵌一层只增噪音）
+            if tag == kTagSplashExpertMemory   { cfg.expertMemory = quota }
+            else if tag == kTagSplashPleMemory { cfg.pleMemory = quota }
+            else                               { cfg.sparseKvMemory = quota }
         // ── Splash 1.7.4 / 1.7.5 新增外露项的 free-text 入口，按引擎 --help 的取值约定
         // **当场校验**（宁可拒收并说清原因，也不写一个会让服务起不来的值）：
         case kTagSplashShutdownTimeout:
@@ -8381,6 +8461,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case kTagCacheDir:       return ("Custom cache directory", "folder for --persistent-cache", cfg.cacheDir)
         // ── Splash 1.3.x–1.7.1 新增外露项
         case kTagSplashThinkingBudget: return ("Custom thinking token budget", "max thinking tokens per request, e.g. 8192", cfg.thinkingTokenBudget)
+        // ── 三个「模型部件 RAM 缓存」配额。这段文案同时用作输入弹窗与拒收报错，
+        // 所以把**合法形态**写进去（auto / off / 数字+单位），而不只解释参数含义。
+        case kTagSplashExpertMemory: return ("Expert memory (--expert-memory)",
+            "RAM ceiling for the MoE expert store.\n\n"
+            + "Experts that fit stay in RAM; the rest are streamed back from SSD, "
+            + "which costs decode time. auto (the default, and the right choice on a "
+            + "128 GB Mac) is elastic — it grows into whatever memory is free and hands "
+            + "it back when other apps need it, so a fixed number here only ever removes "
+            + "that elasticity.\n\n"
+            + "off loads every expert into RAM instead.\n\n"
+            + "Accepts: auto | off | a size such as 16G / 1200M.", cfg.expertMemory)
+        case kTagSplashPleMemory: return ("PLE memory (--ple-memory)",
+            "RAM row-cache for the PLE n-gram table (Qwen4's whole table is ≈ 11.5 GB).\n\n"
+            + "auto (default) caches at most the rows of a 128K-token prompt, less where "
+            + "memory is short. Official testing found no hit-rate gain from growing this "
+            + "cache (256 MiB → 2 GiB hit as often), while the same RAM spent on the expert "
+            + "store made a 24 GB Mac decode 11–23% faster — so auto leaves it to the experts.\n\n"
+            + "off keeps the whole table resident.\n\n"
+            + "Accepts: auto | off | a size such as 2G / 512M.", cfg.pleMemory)
+        case kTagSplashSparseKvMemory: return ("Sparse KV memory (--sparse-kv-memory)",
+            "RAM cache for the KV blocks a block-sparse model reads from SSD "
+            + "(e.g. 1200M).\n\n"
+            + "Only models with a sparse-KV partition (such as Flash-Next) use it; "
+            + "other models ignore it without erroring.\n\n"
+            + "auto (default) never drops below the engine's own floor.\n\n"
+            + "Accepts: auto | a size such as 1200M / 2G.", cfg.sparseKvMemory)
         // ── Splash 1.7.4 / 1.7.5 新增外露项
         case kTagSplashShutdownTimeout: return ("Custom shutdown timeout",
             "Seconds that requests already running get to finish after a stop (new and waiting ones get 503 at once).\n\n"
@@ -8582,6 +8688,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 允许小数（如 1.5GB）与整数；引擎帮助里的 <n> 未限定整数，10GB/32GB 都是常见写法
         guard let n = Double(digits), n > 0 else { return nil }
         return (n == n.rounded() ? String(Int(n)) : digits) + unit
+    }
+
+    /// 解析 splash 的**内存配额**取值（`--expert-memory` / `--ple-memory` /
+    /// `--sparse-kv-memory` 三项共用）。
+    ///
+    /// **为什么不复用上面的 `parseEngineSize`**：那是 sd.cpp / mfluxible 的
+    /// `<n>{{KB,MB,GB}}` 口径；splash 的 help 写的是 `auto`/`SIZE`/`off`，
+    /// 官方样例是 `16G` / `2G` / `1200M`（短单位，且多出 auto/off 两个非数字取值）。
+    /// 拿前者来校验后者会把每一个合法值都拒掉。
+    ///
+    /// 为什么必须拦：这三项是 **RAM 配额**，填错不会有任何报错 ——
+    /// 引擎只会按一个荒谬的上限跑，或者把可用内存吃穿。与 shutdownTimeout /
+    /// maxRam 同一纪律：宁可当场拒收并说清原因。
+    ///
+    /// 合法形态：`auto` / `off`（大小写不敏感，归一成小写），
+    /// 或 `<正数><单位>`，单位 K/M/G/T（可带尾随 B；归一成 help 里的短大写写法）。
+    /// - Returns: 归一后的字符串；非法返回 nil，由调用方拒收
+    private func parseSplashMemoryQuota(_ raw: String) -> String? {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return nil }
+        let lower = v.lowercased()
+        if lower == "auto" || lower == "off" { return lower }
+        let upper = v.uppercased()
+        // 短写法（G/M）与带 B 写法（GB/MB）都收 —— 用户两种都会写，而 help 里的
+        // 样例是短写法。两张表并存不存在"长单位被短单位抢匹配"的问题：
+        // "16GB" 不以 G 结尾、"16G" 不以 B 结尾，后缀天然互斥。
+        guard let unit = ["KB", "MB", "GB", "TB", "K", "M", "G", "T"]
+            .first(where: { upper.hasSuffix($0) }) else { return nil }
+        let digits = String(upper.dropLast(unit.count)).trimmingCharacters(in: .whitespaces)
+        // 允许小数（1.5G）；**裸数字拒收** —— 没有单位的 "16" 含义不明确（MiB? GiB?），
+        // 猜一个单位写进配置，比当场拒收危险得多。
+        //
+        // 上界不是可选的：Swift 的 `Int(Double)` 越界是 **trap（整个 App 崩掉）**，
+        // 不是返回 nil。没有这个上界，"1E20" / "99999999999999G" 这类输入会直接
+        // 让菜单栏进程在 pickCustom 里崩溃。而百万级的单位数（16G 里的 16、
+        // 1200M 里的 1200 都远在其下）也不可能是任何机器的 RAM 配额。
+        guard let n = Double(digits), n > 0, n.isFinite, n <= 1_000_000 else { return nil }
+        let short = unit.hasSuffix("B") ? String(unit.dropLast()) : unit
+        return (n == n.rounded() ? String(Int(n)) : digits) + short
     }
 
     /// 解析**上下文 token 数**（--ctx-size <n>，引擎收纯整数）。
