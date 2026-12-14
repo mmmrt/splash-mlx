@@ -3283,7 +3283,17 @@ private func spawnDetached(_ argv: [String], env: [String: String],
 struct Status {
     var up = false
     var maxContext = 0
+    /// **最近一个采样窗口**的解码速率（瞬时值）：Δ(解码输出 token) ÷ Δ(解码耗时累计)，
+    /// 口径见 status() 的增量计算说明。0 = 本窗口没有解码发生（空闲 / 首次采样无基线）。
+    /// **永不承载历史累计均值** —— 旧实现在空闲时回填引擎的累计均值，被历史请求
+    /// 摊薄、缓慢漂移，却当"当前速度"显示（用户报"不准"的根因）。显示层据此门控：
+    /// KPI 行与菜单栏按钮在 tps == 0 时都不显示速度。
     var tps = 0.0
+    /// 引擎自报的「启动以来累计平均」解码速率（metrics.decode_tokens_per_second）。
+    /// **仅供 --status CLI 诊断**：CLI 是新进程、只探一次、没有采样基线，增量口径的
+    /// tps 恒为 0，打出来等于没打 —— 只能报引擎原始值，但必须显式标注口径
+    /// （见 printSlotStatus），免得被误读成当前速率。菜单 / 菜单栏**永不读它**。
+    var engineAvgTps = 0.0
     var accept = 0.0
     var ttftP50 = 0.0
     var memoryPressure = ""
@@ -4715,8 +4725,13 @@ enum Service {
                     if dTokens > 0, dWallSec > 0 { s.tps = dTokens / dWallSec }
                 }
             }
-            // 增量算不出（首次采样 / 本窗口无解码）时退回累计均值，保证不空显
-            if s.tps == 0, let d = num(m["decode_tokens_per_second"]) { s.tps = d }
+            // 引擎自报的累计均值**只进诊断字段**，绝不回填 tps：回填等于让空闲时的
+            // "当前速度"承载全历史均值（被历史请求摊薄、缓慢漂移、低估当前约 1/3），
+            // 正是用户报"不准"的根因。tps 从此只有一个语义：最近窗口的瞬时速率，
+            // 空闲时为 0 —— 显示层（菜单 KPI 行 / 菜单栏按钮）据此门控，空闲不显示速度。
+            // --status CLI 是新进程、没有采样基线、算不出增量，改读这个字段拿引擎
+            // 原始值做诊断，但显式标注口径（取舍说明见 printSlotStatus）。
+            if let d = num(m["decode_tokens_per_second"]) { s.engineAvgTps = d }
             if let d = num(m["draft_acceptance_rate"]) { s.accept = d }
             if let t = m["ttft_ms"] as? [String: Any], let p = t["p50"] as? Double { s.ttftP50 = p }
         }
@@ -5318,9 +5333,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 别名 st，而 st 跟随全局 activeTab —— 两者必须同源，否则可能拿 Image 的
         // isRunning 去决定要不要显示 Chat 的 tok/s。
         if snapshot(for: activeTab).isRunning {
-            let it = disabled(kpiSpeedLine())
-            it.representedObject = kKpiSpeed      // 供 updateOpenMenuValues 原地更新
-            menu.addItem(it)
+            // 速度行门控（与菜单栏按钮 applyStatusButton 同一规则）：只在有「当前速率」
+            // 时显示。st.tps 现在严格是最近采样窗口的瞬时值（增量口径），空闲恒为 0 ——
+            // 旧实现在这里回退显示引擎的全历史累计均值，缓慢漂移、被误读成当前速度
+            //（本次修复的根因），现在空闲就不显示这行，与菜单栏按钮的速度消失保持同步。
+            // 图像引擎例外：它们的"速率行"报的是模型/量化/内存（无 tok/s 语义），
+            // 不属于误显问题，照旧按 isRunning 显示。
+            let showSpeedRow = activeEngine != .splash || status(of: activeTab).tps > 0
+            if showSpeedRow {
+                let it = disabled(kpiSpeedLine())
+                it.representedObject = kKpiSpeed      // 供 updateOpenMenuValues 原地更新
+                menu.addItem(it)
+            }
             if let t = kpiTtftLine() {
                 let ttft = disabled(t)
                 ttft.representedObject = kKpiTtft
@@ -5853,8 +5877,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         var text = ""
         if cfg.showModelName { text += " " + modelShortName() }
         // 统一规则：只在"引擎忙 + 结束后 2 秒"内显示速度。
-        // 不能只看 st.tps > 0 —— Splash 的 /status 报的是它自己的平滑值、**永不归零**，
-        // 那样速度会常驻菜单栏。
+        // st.tps 已是增量口径（最近窗口无解码即归 0），tps > 0 是主门控；
+        // recentlyBusy 是第二道保险，盖住"最后一次正增量与忙判定跨窗口"的过渡段。
+        // KPI 行（buildMenu）同样以 tps > 0 门控，两条显示路径不再各说各话。
         let recentlyBusy = Date().timeIntervalSince(lastBusyAt) <= 2.0
         if cfg.showSpeed, st.tps > 0, recentlyBusy {
             // 有模型名时用 ｜ 隔开，否则两者会连成一片看不出边界
@@ -6068,7 +6093,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             switch it.representedObject as? String {
             // 必须用与 buildMenu 同一个 kpi*Line() 包装：这里若直接写 speedLineText()，
             // 原地刷新会把页签前缀抹掉，展开中的菜单就又变回"不知道是哪一侧"的数字。
-            case kKpiSpeed: it.title = kpiSpeedLine()
+            case kKpiSpeed:
+                // 与 buildMenu 的门控同一规则：生成结束（tps 归 0）后把这行藏起来，
+                // 而不是留着显示 "0.0 tok/s" —— 展开中的菜单与重开后的结构必须一致。
+                // 图像引擎没有 tok/s 语义，照旧常显。
+                it.title = kpiSpeedLine()
+                it.isHidden = activeEngine == .splash && st.tps <= 0
             case kKpiTtft:  it.title = kpiTtftLine() ?? it.title
             // 必须改 attributedTitle：设 title 会把富文本覆盖掉，
             // 展开中的菜单一刷新就退回纯文本、丢掉温度分档配色。
@@ -8898,12 +8928,18 @@ private func printSlotStatus(_ cfg: Config, _ s: EngineSlot, _ isActive: Bool) {
         } else {
             // 与 speedLineText() 同一规则：accept < 0 是「无投机解码」哨兵，
             // 省略该段，免得 --status 打出 "accept -100.0%"。
+            //
+            // 这里**故意**读引擎自报的累计均值（st.engineAvgTps）而不是 st.tps：
+            // --status 是新进程、只探一次、没有采样基线，增量口径的 st.tps 恒为 0，
+            // 打出来等于没打。诊断工具报引擎原始值（启动以来的平均解码速率）是合理
+            // 的，但必须显式标注口径，免得被误读成当前速率。菜单 / 菜单栏则只看
+            // st.tps（瞬时值，空闲不显示）—— 两条路径的语义分工见 Status.engineAvgTps。
             if st.accept < 0 {
-                print(String(format: "speed:     %.1f tok/s · memory %.1f GB",
-                             st.tps, st.residentGB))
+                print(String(format: "speed:     %.1f tok/s (engine avg since start) · memory %.1f GB",
+                             st.engineAvgTps, st.residentGB))
             } else {
-                print(String(format: "speed:     %.1f tok/s · accept %.1f%% · memory %.1f GB",
-                             st.tps, st.accept * 100, st.residentGB))
+                print(String(format: "speed:     %.1f tok/s (engine avg since start) · accept %.1f%% · memory %.1f GB",
+                             st.engineAvgTps, st.accept * 100, st.residentGB))
             }
         }
     }
@@ -9278,7 +9314,13 @@ func runCLI(_ argv: [String]) -> Bool {
         }
         for i in 0..<10 {
             let s = Service.status()
-            print(String(format: "  t=%2ds  metrics=%@  tps=%6.1f  stale=%3.0f  state=%@",
+            // 旧格式串 5 个格式符只配了 4 个参数：stale=%3.0f 是 tpsStaleSeconds 时代
+            // 的遗留（该字段在增量口径改造时已删，参数随之被拿掉），于是第 4 参
+            // "up"/"down"（String）被喂给 %3.0f（要浮点）、第 5 符 %@ 无参数 →
+            // 未定义行为，stale/state 打出垃圾值。"采样陈旧度"概念现已不在 Status 中，
+            // 删掉该格式符即可。tps 这里是增量口径的瞬时值：第一轮循环记基线（打 0），
+            // 生成期间从第二轮起打印真实速率。
+            print(String(format: "  t=%2ds  metrics=%@  tps=%6.1f  state=%@",
                          i * 2, s.metricsAvailable ? "yes" : "no", s.tps,
                          s.up ? "up" : "down"))
             Thread.sleep(forTimeInterval: 2)
