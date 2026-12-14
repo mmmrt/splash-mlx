@@ -1158,6 +1158,12 @@ private let kSZOMB: UInt32 = 5
 private let kMenuTabChat  = "tab:chat"
 private let kMenuTabImage = "tab:image"
 
+/// 「spawn 在途」窗口（秒，P1-1）。start() 在 spawn 成功后**立即**写 pidfile，
+/// 而 start 流程本身（flag 探测 / HTTP 探测 / 参数拼装）要几秒 —— 下发启动命令后
+/// 这个窗口内 pidfile 还没动静是正常在途，不能据此判「spawn 后立即崩溃」。
+/// 超出窗口仍无存活进程，则只能是失败，engineExited 恢复判定（见其实现）。
+private let kSpawnInFlightSeconds: TimeInterval = 10
+
 /// 标记需要原地更新的菜单行（见 updateOpenMenuValues）
 private let kKpiSpeed = "kpi:speed"
 private let kKpiTtft  = "kpi:ttft"
@@ -1185,12 +1191,42 @@ private var logErrPath: String { homeURL().appendingPathComponent("Library/Logs/
 /// mfluxible 的日志按端口落到它自己的安装目录（~/.mfluxible/logs/），与 LLM 引擎的
 /// ~/Library/Logs 分开。stdout/stderr 合并写同一文件：uvicorn 访问日志与模型下载/量化
 /// 进度交错出现，拆两个文件反而难排查。
-private var mfluxibleLogPath: String {
-    homeURL().appendingPathComponent(".mfluxible/logs/mfluxible-\(activePort).log").path
+/// 端口显式传参（P2-7 配套）：日志路径必须按 **slot 自己的** 端口算，
+/// 不能读全局 activePort —— 后台起停与主线程切页签交错时会拼到另一侧的端口上。
+private func mfluxibleLogPath(port: String) -> String {
+    homeURL().appendingPathComponent(".mfluxible/logs/mfluxible-\(port).log").path
 }
-/// 当前引擎的日志路径（启动重定向 / View runtime log / About 共用这一份真相）
-private var engineLogOutPath: String { activeEngine == .mfluxible ? mfluxibleLogPath : logOutPath }
-private var engineLogErrPath: String { activeEngine == .mfluxible ? mfluxibleLogPath : logErrPath }
+
+/// sd.cpp 的日志按端口落到引擎安装目录 /Applications/sd.cpp/logs/（P2-7）。
+///
+/// 为什么必须单独一路：sd-server 原先和 splash 共用 ~/Library/Logs/splashmlx.{out,err}.log
+/// —— 两个引擎的日志灌进同一个文件，排查时互相淹没（"View runtime log" 打开的也是混流）。
+/// 目录不存在（没装在推荐位置、或用了 SDCPP_BIN 指到别处）时退回 ~/Library/Logs，
+/// 绝不因为日志目录缺失而丢日志。
+private func sdcppLogPath(port: String) -> String {
+    let preferred = "/Applications/sd.cpp/logs/sdcpp-\(port).log"
+    let dir = (preferred as NSString).deletingLastPathComponent
+    return FileManager.default.fileExists(atPath: dir)
+        ? preferred
+        : homeURL().appendingPathComponent("Library/Logs/sdcpp-\(port).log").path
+}
+
+/// 按引擎 + 端口取日志路径（P2-7 的单一真相）：splash → ~/Library/Logs 双文件；
+/// mfluxible → ~/.mfluxible/logs 合流；sd.cpp → /Applications/sd.cpp/logs（缺失时退回 ~/Library/Logs）。
+/// stdout/stderr 分文件只有 splash 需要（mfluxible/sd.cpp 合流，理由见各自路径的注释）。
+private func engineLogPath(for engine: Engine, port: String, stdout: Bool) -> String {
+    switch engine {
+    case .splash:    return stdout ? logOutPath : logErrPath
+    case .mfluxible: return mfluxibleLogPath(port: port)
+    case .sdcpp:     return sdcppLogPath(port: port)
+    }
+}
+
+/// 当前引擎的日志路径（启动重定向 / View runtime log / About 共用这一份真相）。
+/// 仍读全局量 —— 这两个属性的既有调用点都在已切好上下文的代码路径里；
+/// 跨 slot 的调用点（spawnDetached / appendEngineLog）一律走 engineLogPath(for:port:) 显式传参。
+private var engineLogOutPath: String { engineLogPath(for: activeEngine, port: activePort, stdout: true) }
+private var engineLogErrPath: String { engineLogPath(for: activeEngine, port: activePort, stdout: false) }
 
 /// 往当前引擎的日志追加一行 App 自己的话（带时间戳）。
 ///
@@ -1206,11 +1242,11 @@ private func appendEngineLog(_ line: String, for slot: EngineSlot? = nil) {
     // 传 slot 时按**该 slot** 的引擎与端口决定文件：stop() / clearStalePidFile() /
     // warnIfImageModelIncompatible() 都不在 withSlotContext 里，读全局
     // engineLogErrPath 会把「停 Image」的诊断写进 Chat 的日志。
+    // P2-7 配套：统一走 engineLogPath(for:port:)，sd.cpp 的诊断也会落到它自己的日志
+    // （旧写法只分流了 mfluxible，sd.cpp 的 App 侧诊断照旧灌进 splash 的 err 日志）。
     let path: String
     if let slot {
-        path = slot.engine == .mfluxible
-            ? homeURL().appendingPathComponent(".mfluxible/logs/mfluxible-\(slot.port).log").path
-            : logErrPath
+        path = engineLogPath(for: slot.engine, port: slot.port, stdout: false)
     } else {
         path = engineLogErrPath
     }
@@ -3209,7 +3245,12 @@ private func esc(_ s: String) -> String {
 
 /// 以新会话（setsid）拉起进程：脱离本 App 的进程组，App 退出后仍存活，
 /// 且 pgid == pid，便于整组（server.py + engine）一次性 kill。
-private func spawnDetached(_ argv: [String], env: [String: String]) -> pid_t? {
+///
+/// P2-7：日志路径由调用方**按 slot 显式传入**，不再读全局 engineLogOutPath/ErrPath ——
+/// 后台启停线程与主线程 withTab 切上下文交错时，读全局量会把引擎日志重定向到
+/// 另一个引擎/端口的文件里（sd.cpp 的输出一度全灌进 splash 的日志，排查时互相淹没）。
+private func spawnDetached(_ argv: [String], env: [String: String],
+                           logOut: String, logErr: String) -> pid_t? {
     var pid: pid_t = 0
 
     var attr: posix_spawnattr_t?
@@ -3218,11 +3259,12 @@ private func spawnDetached(_ argv: [String], env: [String: String]) -> pid_t? {
 
     var actions: posix_spawn_file_actions_t?
     posix_spawn_file_actions_init(&actions)
-    // 日志重定向按引擎分发：LLM 引擎仍落 ~/Library/Logs（行为不变），
-    // mfluxible 落 ~/.mfluxible/logs/mfluxible-<port>.log（stdout/stderr 合并）
-    posix_spawn_file_actions_addopen(&actions, 1, engineLogOutPath,
+    // 日志重定向按引擎分发（路径由调用方算好）：splash 落 ~/Library/Logs 双文件（行为不变），
+    // mfluxible 落 ~/.mfluxible/logs/mfluxible-<port>.log（stdout/stderr 合并），
+    // sd.cpp 落 /Applications/sd.cpp/logs/sdcpp-<port>.log（目录缺失时退回 ~/Library/Logs）
+    posix_spawn_file_actions_addopen(&actions, 1, logOut,
                                      O_WRONLY | O_CREAT | O_APPEND, 0o644)
-    posix_spawn_file_actions_addopen(&actions, 2, engineLogErrPath,
+    posix_spawn_file_actions_addopen(&actions, 2, logErr,
                                      O_WRONLY | O_CREAT | O_APPEND, 0o644)
 
     let argvPtr = argv.map { strdup($0) } + [nil]
@@ -3341,6 +3383,46 @@ enum Service {
     private static var versionCache: [pid_t: String?] = [:]
     private static var installedCache: [Engine: String] = [:]
 
+    // MARK: 启停生命周期串行化（P0-1 / P1-7）
+
+    /// 启停/重启/接管的**串行**派发队列（P0-1）。
+    ///
+    /// 旧代码全部走 `DispatchQueue.global()`：并发队列，启停互踩 ——
+    /// `start()` 的「查 pidfile → HTTP 探测 → spawn → 写 pidfile」不是原子序列，
+    /// 同一 slot 两次并发 start 会双 spawn，pidfile 被败者覆盖，
+    /// 胜者的进程变成「菜单看不见、停不掉、还抱着端口」的孤儿。
+    /// 串行化后同一进程内的生命周期操作天然有序；
+    /// **跨进程**（GUI + CLI 同时操作）的竞态由 `start()` 内部的
+    /// 「条件写 pidfile + spawn 后竞态回退」兜住（进程内锁管不到另一个进程）。
+    static let lifecycleQueue = DispatchQueue(label: "com.splashmlx.lifecycle", qos: .userInitiated)
+
+    /// 生命周期操作（start/stop/restart/takeover）的统一派发入口。
+    /// 所有调用点都必须走这里，不要再直接 `DispatchQueue.global()`。
+    static func dispatchLifecycle(_ work: @escaping () -> Void) { lifecycleQueue.async(execute: work) }
+
+    /// 全局上下文锁（P0-1 残留竞态的止血）：`withSlotContext` 与主线程 `withTab`
+    /// 都要临时翻转同一组全局量（activeEngine / activePort / cfg.engine 镜像…），
+    /// 交错时会拼错 argv、spawn 错引擎。两处的「翻转→读取→恢复」整段受这把锁
+    /// 保护，**两个翻转方向之间**互斥。
+    ///
+    /// **为什么不能彻底消除**：`Config.serveArguments` 是冻结区（函数体 `switch engine`
+    /// 只认全局镜像），拼参数必须发生在翻转窗口内，而窗口内的 flag 探测
+    /// （`--help` spawn）冷缓存时可达 ~1s。锁只能把「交错」变成「排队」，
+    /// 不能把窗口缩到零 —— 这是冻结区约束下的取舍，残留风险见审计回报。
+    ///
+    /// **已知残留面（FINDING-2，QA 评审记录）**：contextLock 只约束
+    /// withSlotContext / withTab 这两个方向；主线程的 `followTab→applyTab` 与
+    /// pickValue 尾路的 `applyConfig` 同样翻转这组全局量、但**不持锁**。
+    /// 理论上它们若恰好落进后台 start 的持锁窗口，P0 原始症状（拼错 argv）
+    /// 仍可能出现 —— 暴露面是冷缓存 --help 窗口（~0.3–1s，每引擎一次），
+    /// 已由 prewarmProbes 预热缓解。不做「给 applyTab 加持锁外壳」的重构：
+    /// withSlotContext 内部就调用 applyTab，NSLock 不可重入，直接加锁会自死锁。
+    /// 此处如实记录为已知限制，与冷探测残留并列。
+    ///
+    /// **持锁纪律**：NSLock 不可重入。`withSlotContext` / `withTab` 不得嵌套；
+    /// 现有调用链（start / CLI / buildMenu / validateMenuItem）均无嵌套。
+    static let contextLock = NSLock()
+
     // MARK: slot 化
     //
     // Chat 与 Image 是两个**并存**的进程，而下面这些方法过去全部读全局量
@@ -3366,13 +3448,22 @@ enum Service {
     /// 且 flag 探测结果按「当前引擎」单份缓存。要拼出另一个 slot 的启动参数，
     /// 除了把上下文切过去别无他法。
     ///
-    /// **线程纪律**：切换期间全局量对其它线程可见。目前只有 CLI（单线程一次性进程）
-    /// 会真正走跨 slot 启动；App 侧启动的永远是当前激活 slot，此时
-    /// `applyTab` 写入的是同一组值，等于空操作，不存在竞态。
-    /// 批次 2 若让主线程也跨 slot 查询（状态行同时显示两侧），必须保证那部分
-    /// 在后台队列上串行完成、只把结果传回主线程 —— 否则菜单可能在切换窗口里
-    /// 渲染出另一侧的引擎。探测缓存本身已按引擎分键，不会因此被冲掉。
+    /// **线程纪律（P0-1 修订）**：旧注释声称「App 侧启动的永远是当前激活 slot，
+    /// 不存在竞态」—— 那是错的：主线程 buildMenu 每秒经 `withTab` 翻转同一组全局量，
+    /// 后台 start() 的「翻转→读 engineBin/serveArguments→恢复」与之交错时会拼错
+    /// argv、spawn 错引擎。现在两处翻转（本函数 / AppDelegate.withTab）都在
+    /// `contextLock` 下整段执行，**两个翻转方向之间**互斥。
+    /// 注意措辞边界（FINDING-2）：这不等于「翻转窗口对其它线程原子」——
+    /// followTab→applyTab / applyConfig 仍是不持锁的翻转面，见 contextLock 声明处。
+    /// 残留约束：持锁窗口内不得有慢操作（HTTP / spawn / sleep）—— 否则主线程
+    /// buildMenu 会被连带阻塞。start() 已改成两阶段（只有拼 argv 在窗口内），
+    /// 新代码不得把慢操作放回 withSlotContext / withTab 里。
+    /// 探测缓存按引擎分键，不会因上下文切换被冲掉。
     static func withSlotContext<T>(_ s: EngineSlot, _ cfg: Config, _ body: () -> T) -> T {
+        // P0-1：翻转窗口整段受 contextLock 保护（见 contextLock 的说明）。
+        // 主线程 withTab 也在同一把锁下翻转，两个方向不会再交错改写全局量。
+        contextLock.lock()
+        defer { contextLock.unlock() }
         let savedTab = activeTab
         let savedEngine = activeEngine
         let savedPort = activePort
@@ -3836,6 +3927,54 @@ enum Service {
 
     static func installedVersion() -> String? { installedVersion(activeSlot) }
 
+    // MARK: 版本缓存只读（P2-5）
+
+    /// 只读「正在运行的版本」缓存：未探过/探不到一律返回 nil，**绝不 spawn 子进程**。
+    ///
+    /// 主线程的 buildMenu / 状态行用它：runningVersion 缓存未命中时要 spawn lsof
+    /// （0.1–0.3s），每秒重建菜单的 App 不能赌缓存命中。预热由 refresh() 的后台
+    /// 闭包负责（调的是带 spawn 的 runningVersion/installedVersion）。
+    static func peekRunningVersion(_ s: EngineSlot) -> String? {
+        guard pidBelongsToSlot(s), let pid = recordedPID(s), isAlive(pid) else { return nil }
+        cacheLock.lock()
+        let hit = versionCache[pid]
+        cacheLock.unlock()
+        return hit ?? nil
+    }
+
+    /// 只读「已安装的版本」缓存（同 peekRunningVersion 的纪律）。
+    /// `installedQueried` 为 true 但缓存值为 nil（探测失败过）也返回 nil ——
+    /// 与带 spawn 版本的语义一致（探不到就是没有），且不会每秒重试 spawn。
+    static func peekInstalledVersion(_ s: EngineSlot) -> String? {
+        let engine = s.engine
+        cacheLock.lock()
+        let queried = (installedQueried[engine] == true)
+        let value = installedCache[engine]
+        cacheLock.unlock()
+        return queried ? value : nil
+    }
+
+    // MARK: 后台预热
+
+    /// 预热两个 slot 的探测缓存（**只能从后台队列调** —— 全是 spawn 类操作）：
+    ///
+    /// · serveFlags（`--help` spawn，~0.3–1s/引擎）：start() 的 contextLock 持锁窗口里
+    ///   唯一可能慢的环节。缓存热时 argv 拼装是纯内存操作（毫秒级），主线程
+    ///   buildMenu → withTab 就不会被锁阻塞超过 ~100ms。显式引擎版（serveFlags(for:)）
+    ///   不需要翻转上下文，预热不会与主线程的读交错。
+    /// · running/installedVersion（lsof / --version spawn，P2-5）：主线程只读 peek* 缓存。
+    ///
+    /// 引擎升级会让 invalidateCachesIfEngineChanged 失效缓存，所以 refresh() 每轮
+    /// 都调它保持常热 —— 热态成本只剩指纹检查（文件系统属性读，毫秒级）。
+    static func prewarmProbes(cfg: Config) {
+        for t in Tab.allCases {
+            let s = slot(cfg, t)
+            _ = serveFlags(for: s.engine)
+            _ = runningVersion(s)
+            _ = installedVersion(s)
+        }
+    }
+
     // MARK: 引擎能力探测
 
     /// 引擎身份指纹 —— 用来判断"引擎被换过了"。
@@ -3886,16 +4025,21 @@ enum Service {
 
     /// `<引擎> --help` 里出现的所有长选项名（形如 "--max-cache-disk"）。
     /// 按引擎缓存 —— 同样要 spawn 一个 Python。
-    static func serveFlags() -> Set<String> {
-        // **先在函数入口取一次 engine 快照，之后全程只用它**。
-        // 本函数会被后台队列（start() 的 serveArguments 探 flag）与主线程
-        // （buildMenu → flagsProbed）同时调用，而 withSlotContext 会在后台改写
-        // 全局 activeEngine。快照放在最前面，保证「失效哪个引擎的缓存」
-        // 「用哪个引擎的 bin/help」「按哪个键读写缓存」三者始终是同一个引擎。
-        let engine = activeEngine
+    static func serveFlags() -> Set<String> { serveFlags(for: activeEngine) }
+
+    /// 显式引擎版（P0-1 配套）：预热路径用它**不翻转上下文**地探任意引擎的 flag。
+    ///
+    /// 无参版会被后台队列（start() 的 serveArguments 探 flag）与主线程
+    /// （buildMenu → flagsProbed）同时调用，而 withSlotContext 会在后台改写
+    /// 全局 activeEngine —— 所以**函数入口先取一次 engine 快照，之后全程只用它**，
+    /// 保证「失效哪个引擎的缓存」「用哪个引擎的 bin/help」「按哪个键读写缓存」
+    /// 三者始终是同一个引擎。显式版把快照变成参数，预热（prewarmProbes）便不必
+    /// 为了探 B 引擎而把全局上下文切到 B 再切回（那会与主线程的读交错）。
+    static func serveFlags(for engine: Engine) -> Set<String> {
         // 注意：此行必须在**不持锁**时调用 —— invalidateCachesIfEngineChanged()
         // 内部自己 lock()/unlock()，而 NSLock 不可重入，外面再持锁就会死锁。
-        // 显式传快照：不传的话它默认读全局 activeEngine，可能与上面的快照分叉。
+        // engine 是显式参数（无参版传入 activeEngine 快照）：「失效哪个引擎的缓存」
+        // 「用哪个引擎的 bin/help」「按哪个键读写缓存」三者始终同一引擎。
         invalidateCachesIfEngineChanged(engine)
         cacheLock.lock()
         let cached = serveFlagsCache[engine]
@@ -3913,10 +4057,10 @@ enum Service {
             return fixed
         }
         // run() 会 spawn 一个 Python（数百毫秒），必须在锁外执行。
-        // **一律用 L3869 快照的 `engine`，不再读全局 `activeEngine` / `engineBin`**：
+        // **一律用参数 `engine`，不读全局 `activeEngine` / `engineBin`**：
         // 本函数会被后台队列（start() 经 serveArguments 探 flag）与主线程
         // （buildMenu → flagsProbed）同时调用，而 withSlotContext 会在后台改写
-        // 全局 activeEngine。若缓存键取快照、可执行文件/参数取全局，就会出现
+        // 全局 activeEngine。若缓存键取参数、可执行文件/参数取全局，就会出现
         // 「按 A 引擎的键存 B 引擎的 flags」这种查不到又清不掉的错配。
         // `Engine.bin` 与 `helpArguments` 都按 engine 自身取值，天然无此问题。
         let r = run(engine.bin, engine.helpArguments)
@@ -3948,21 +4092,29 @@ enum Service {
 
     /// 启动指定 slot 的引擎进程。
     ///
-    /// 整段跑在 `withSlotContext` 里：函数体内所有引擎相关的读取
-    /// （`engineBin`、`activeEngine`、`engineLogErrPath`、`pidURL`、`cfg.serveArguments`）
-    /// 都走全局量，而 `serveArguments` 是冻结区、只认全局上下文。把上下文切到目标 slot，
-    /// 这一百多行拼装逻辑就无需逐行改成参数传递，也不会出现「按 A 引擎探 flag、
-    /// 给 B 引擎拼参数」的错配。
+    /// P0-1 两阶段结构（函数头内联注释有完整说明）：只有 `cfg.serveArguments`
+    /// （冻结区，函数体 `switch engine` 读全局镜像）与 `engineBin` 仍在
+    /// `withSlotContext` 翻转窗口内拼装；其余引擎相关读取（s.engine / s.bin /
+    /// s.port / 显式日志路径）已全部 slot 参数化、在锁外执行 —— 慢操作
+    /// （HTTP 探测 / lsof / spawn / 0.4s 回查 / pidfile）不得放回持锁窗口，
+    /// 否则主线程 buildMenu 会被连带阻塞（见 contextLock 声明处）。
     static func start(cfg: Config, _ s: EngineSlot) -> String {
-        // 下面整段仍在 withSlotContext 里：engineBin / activeEngine / engineLogErrPath /
-        // cfg.serveArguments 都走全局量，切到目标 slot 才不会「按 A 引擎探 flag、
-        // 给 B 引擎拼参数」。显式 return 把闭包结果带出去。
+        // ── P0-1：两阶段结构，把 contextLock 的持锁窗口缩到最小 ──
         //
-        // staleNote 在闭包里算、在日志被 createFile 截断**之后**落盘：
+        // 旧版整个函数包在 withSlotContext 里：status 探测（HTTP 最长 2.5s）、
+        // lsof、spawn、0.4s 回查等待全部发生在 contextLock 持锁期间 ——
+        // 主线程 buildMenu → withTab 会被连带阻塞秒级，违反「主线程不得冻结 >100ms」。
+        //
+        // 现在只有**唯一一处**需要翻转上下文：`cfg.serveArguments` 是冻结区
+        // （函数体 `switch engine` 读全局镜像），argv 拼装必须发生在翻转窗口内。
+        // 其余全部改成 slot 参数化（s.engine / s.bin / s.port / 显式日志路径），
+        // 在锁外执行 —— 持锁窗口 = 翻转 + 读 engineBin + 拼 argv（serveFlags 缓存
+        // 命中时是纯内存操作，毫秒级；缓存由启动预热与 refresh 后台预热保温）。
+        //
+        // staleNote 在日志被 createFile 截断**之后**落盘：
         // 自愈这件事必须留痕，否则用户只看到「这次能启动」，下次再遇到同样的陈旧 pidfile
         // 仍然无从判断是怎么好的。
         var staleNote: String?
-        return withSlotContext(s, cfg) {
         // ── 陈旧 pidfile 自愈 ──
         //
         // 旧代码这里是 `if managed(s) { return "already running" }`，而当时的 managed()
@@ -3991,18 +4143,24 @@ enum Service {
         // pid 文件却被新 pid 覆盖，造成"显示托管中、实际服务是死的"的错乱状态。
         if status(s).up {
             let who = pidsOnPort(s).map(String.init).joined(separator: ",")
-            return "refusing to start: port \(activePort) is held by an external process (pid \(who)). Stop it first, or use --takeover"
+            // P0-1 配套：端口取 slot 自己的（s.port），不再读全局 activePort ——
+            // 本段已不在上下文翻转窗口内，全局量可能指向另一侧
+            return "refusing to start: port \(s.port) is held by an external process (pid \(who)). Stop it first, or use --takeover"
         }
         try? FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
         // 日志目录按引擎分发：mfluxible 的 ~/.mfluxible/logs 不存在时先创建，
-        // 否则 posix_spawn 的 addopen 会失败、服务起不来
+        // 否则 posix_spawn 的 addopen 会失败、服务起不来。
+        // P0-1 配套 + P2-7：路径按 slot 显式算（engineLogPath），不读全局量 ——
+        // 截断日志这种破坏性操作绝不能因为上下文交错截到另一个引擎的文件。
+        let logOut = engineLogPath(for: s.engine, port: s.port, stdout: true)
+        let logErr = engineLogPath(for: s.engine, port: s.port, stdout: false)
         try? FileManager.default.createDirectory(
-            at: URL(fileURLWithPath: engineLogErrPath).deletingLastPathComponent(),
+            at: URL(fileURLWithPath: logErr).deletingLastPathComponent(),
             withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: engineLogOutPath, contents: nil)
-        FileManager.default.createFile(atPath: engineLogErrPath, contents: nil)
+        FileManager.default.createFile(atPath: logOut, contents: nil)
+        FileManager.default.createFile(atPath: logErr, contents: nil)
         // 陈旧 pidfile 的自愈记录只能在这里写（日志刚被上面两行清空）
-        if let line = staleNote { appendEngineLog(line) }
+        if let line = staleNote { appendEngineLog(line, for: s) }
 
         // ── 模型兼容性门（仅图像引擎）：配置里的模型引擎根本不认识时**拒绝 spawn** ──
         //
@@ -4016,9 +4174,10 @@ enum Service {
         // 拦下的条件**只有** `.localPathNotAccepted`（引擎确定不收），
         // `needsDownload`（正常下载流程）与 `unknown`（venv 探不到，无法判定）一律放行。
         // 日志同时落盘，弹窗外也能追溯。
-        if activeEngine == .mfluxible, !cfg.mfluxible.model.isEmpty {
+        // P0-1 配套：引擎判定一律用 s.engine（slot 真相），不读全局 activeEngine
+        if s.engine == .mfluxible, !cfg.mfluxible.model.isEmpty {
             let verdict = MfluxibleCompat.check(cfg.mfluxible.model, hfHub: hfHubDir)
-            appendEngineLog("[Splash-MLX] model compat (\(cfg.mfluxible.model)): \(verdict.summary)")
+            appendEngineLog("[Splash-MLX] model compat (\(cfg.mfluxible.model)): \(verdict.summary)", for: s)
             if verdict.shouldWarn {
                 return "model not loadable: \(verdict.summary)"
                     + " — mfluxible only accepts keys from its MODELS table, not file paths."
@@ -4033,12 +4192,12 @@ enum Service {
         // 界面表现为「托管中 → 起不来 → stopped」，真正的失败原因只在 stderr 末尾。
         // 而且 sd.cpp 的报错信息是英文原始日志（"failed to load model from ..."），
         // 用户很难判断到底是路径写错、还是三个组件里哪一个没填。
-        if activeEngine == .sdcpp {
+        if s.engine == .sdcpp {
             let sd = cfg.sdcpp
             let miss = sd.missingComponents
             if !miss.isEmpty {
                 let msg = "[Splash-MLX] sd.cpp: missing required component(s): \(miss.joined(separator: ", "))"
-                appendEngineLog(msg)
+                appendEngineLog(msg, for: s)
                 return "refusing to start: sd.cpp needs all three components — missing "
                     + "\(miss.joined(separator: ", ")). Set them in Settings ▸ sd.cpp."
             }
@@ -4049,7 +4208,7 @@ enum Service {
                                   ("VAE", sd.vaePath)] {
                 if !FileManager.default.fileExists(atPath: path) {
                     let msg = "[Splash-MLX] sd.cpp: \(label) not found at \(path)"
-                    appendEngineLog(msg)
+                    appendEngineLog(msg, for: s)
                     return "refusing to start: sd.cpp \(label) does not exist at \(path)"
                 }
             }
@@ -4058,43 +4217,57 @@ enum Service {
             if sd.backendSpec.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 appendEngineLog("[Splash-MLX] WARNING: sd.cpp --backend is empty. On Apple Silicon + "
                     + "macOS 27 the int8_convrot text encoder crashes in Metal (EXIT=139). "
-                    + "Set backendSpec to \"te=cpu\" unless you know the engine now handles it.")
+                    + "Set backendSpec to \"te=cpu\" unless you know the engine now handles it.", for: s)
             }
         }
 
         // 加固点四：启动前先确认引擎真的可执行，给出人话报错，
         // 而不是让 posix_spawn 失败后抛一句看不懂的 errno。
-        guard FileManager.default.isExecutableFile(atPath: engineBin) else {
+        // P0-1 配套：二进制取 s.bin（slot 真相），不读全局 engineBin。
+        guard FileManager.default.isExecutableFile(atPath: s.bin) else {
             // 图像引擎给专属安装指引（venv + pip），不崩、不 spawn
-            if activeEngine == .mfluxible {
-                return "engine not found: 未找到 mfluxible-server（\(engineBin)）。"
+            if s.engine == .mfluxible {
+                return "engine not found: 未找到 mfluxible-server（\(s.bin)）。"
                      + "安装：python3.12 -m venv ~/.mfluxible/venv && ~/.mfluxible/venv/bin/pip install mfluxible；"
                      + "或用 MFLUXIBLE_BIN 指向已有二进制"
             }
-            if activeEngine == .sdcpp {
-                return "engine not found: 未找到 sd-server（\(engineBin)）。"
+            if s.engine == .sdcpp {
+                return "engine not found: 未找到 sd-server（\(s.bin)）。"
                      + "下载 stable-diffusion.cpp 的 macOS 预编译包，把 sd-server 与 "
                      + "libstable-diffusion.dylib 一起放到 /Applications/sd.cpp/；"
                      + "或用 SDCPP_BIN 指向已有二进制"
             }
-            return "engine not found: 未找到 \(activeEngine.displayName) 的可执行文件"
+            return "engine not found: 未找到 \(s.engine.displayName) 的可执行文件"
                  + "（已扫 PATH、常见包管理器前缀与 SPLASH_BIN，均无可用二进制）"
         }
         // PATH 由探测结果动态拼出（引擎目录在最前），不再写死 /opt/homebrew，
         // 否则装在其它 prefix 的引擎，其子进程会找不到配套命令。
-        var env = ["PATH": engineLaunchPath,
+        // P0-1 配套：按 s.bin 现算（与全局 engineLaunchPath 同一拼法），不读全局量。
+        let launchBinDir = (s.bin as NSString).deletingLastPathComponent
+        var env = ["PATH": ([launchBinDir] + kSearchDirs).joined(separator: ":"),
                    "HOME": homeURL().path]
         // Splash 的 `--api-key` 默认值就是 SPLASH_API_KEY 环境变量，所以用环境变量注入。
-        if activeEngine == .splash, !cfg.apiKey.isEmpty { env["SPLASH_API_KEY"] = cfg.apiKey }
+        if s.engine == .splash, !cfg.apiKey.isEmpty { env["SPLASH_API_KEY"] = cfg.apiKey }
         // 引擎自带机制：App 进程消失时引擎自行 SIGTERM 释放内存（见引擎 server.py 的
         // `_stop_with()`，其 docstring 明说这是给桌面 App 用的）。不注入的话，
         // App 被 SIGKILL 后几十 GB 权重要等到下次打开 App 才释放。
-        if activeEngine == .splash {
+        if s.engine == .splash {
             env["SPLASH_APP_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        }
+        // P2-6：mfluxible / sd-server 没有 splash 那种引擎侧 parent-death 看门狗
+        // （SPLASH_APP_PID 是 splash server.py 自己实现的），App 崩溃/强杀后它们
+        // 会抱着几十 GB 权重和端口变孤儿。这里把 App pid 用统一的 env 名注入：
+        // ① 引擎侧将来实现对应 watch 时可直接挂钩（契约先行）；
+        // ② 即便引擎暂不识别，多注入一个 env 无副作用，且 `ps eww` 里能看出
+        //    「这个引擎是哪个 App 实例拉起的」，排障有据。
+        // 真正兜住「App 正常退出」一侧的见 applicationWillTerminate 的退出兜底；
+        // 「App 崩溃/强杀」一侧的完全对等需要引擎侧配合，属残留风险（见审计回报）。
+        if s.engine == .mfluxible || s.engine == .sdcpp {
+            env["SPLASHMLX_APP_PID"] = String(ProcessInfo.processInfo.processIdentifier)
         }
         // mfluxible：配置全走环境变量（没有 serve flag），非空才注入。
         // LoRA 是启动时 bake 进模型的 —— 换模型/LoRA/量化必须重启进程才生效。
-        if activeEngine == .mfluxible {
+        if s.engine == .mfluxible {
             let m = cfg.mfluxible
             // 关掉 TOML 发现：我们全走 env，而 env 优先于文件、未识别的 TOML key 又是启动错误，
             // 显式 none 可避免工作目录/用户配置里残留的 mfluxible.toml 悄悄混入额外键
@@ -4113,7 +4286,7 @@ enum Service {
             if let v = m.resolvedMlxWiredLimit { env["MFLUXIBLE_MLX_WIRED_LIMIT_MB"] = v }
             for r in m.rejectedMlxLimits {
                 appendEngineLog("[Splash-MLX] ignored invalid \(r.field)=\(r.value) — expected \(r.expect); "
-                    + "starting with the engine default instead")
+                    + "starting with the engine default instead", for: s)
             }
             // host/port 同时以 flag 传（见 serveArguments，flag 优先）；env 也注入保持一致
             if !m.host.isEmpty { env["MFLUXIBLE_HOST"] = m.host }
@@ -4127,9 +4300,64 @@ enum Service {
             // 这里保持不干预。
         }
 
-        let argv = [engineBin] + cfg.serveArguments
-        guard let pid = spawnDetached(argv, env: env) else {
+        // ── 第二阶段（contextLock 持锁窗口内的唯一代码段）：拼 argv ──
+        //
+        // cfg.serveArguments 是冻结区（函数体 `switch engine` 读全局镜像），
+        // engineBin 也读全局量 —— 两者必须在上下文翻转窗口内读取，否则主线程
+        // withTab 的翻转会与之交错（P0-1 的竞态本体）。
+        // 持锁窗口 = 翻转 + 读 + 拼装：serveFlags 缓存热时（启动预热与 refresh
+        // 后台预热负责保温）是纯内存操作（毫秒级）；冷缓存需 --help spawn
+        // （~0.3–1s，每引擎一次）—— 这是冻结区约束下不可消除的残留成本。
+        // 慢操作（status 探测 / spawn / 0.4s 回查 / pidfile）全部在锁外（见上）。
+        let argv = withSlotContext(s, cfg) { [engineBin] + cfg.serveArguments }
+        // P2-7：日志路径按 slot 显式传入，重定向目标不依赖全局量
+        guard let pid = spawnDetached(argv, env: env, logOut: logOut, logErr: logErr) else {
             return "start failed: posix_spawn returned \(errno)"
+        }
+        // ── spawn 后存活回查（P2-3）──
+        //
+        // 旧代码 spawn 完直接写 pidfile，从不回查进程是否还活着。起不来的引擎
+        // （参数错 / 缺依赖 / 端口被抢后自杀）通常几百毫秒内就退出 —— 那时 pidfile
+        // 已经写上了死 pid，界面先报「托管中」再翻成 exited，真正的原因只在日志里。
+        // 现在等 ~0.4s 回查：已死就走失败路径（顺手收尸，避免在本 App 进程表里
+        // 留僵尸），不写 pidfile。0.4s 在生命周期串行队列上等待，不占主线程。
+        Thread.sleep(forTimeInterval: 0.4)
+        if kill(pid, 0) != 0 || procSnapshot(pid)?.status == Int32(kSZOMB) {
+            _ = reapChild(pid)
+            appendEngineLog("[Splash-MLX] engine exited immediately after spawn (pid \(pid)) "
+                + "— see the runtime log for the reason", for: s)
+            return "start failed: engine process exited immediately after spawn "
+                 + "(see runtime log for the reason)"
+        }
+        // ── 条件写 pidfile（P1-7）──
+        //
+        // 生命周期串行队列已消除**进程内**的并发启停；这里防的是 GUI + CLI
+        // 两个进程同时 start 的竞态：写前复查 pidfile，若已被并发胜者写入
+        // **另一个活进程**的 pid，就不覆盖、并回退杀掉自己刚 spawn 的进程 ——
+        // 否则它会去抢同一个端口，变成「菜单看不见、停不掉」的孤儿。
+        // 只有「pidfile 缺失 / 指着死 pid / 就是自己」才写。
+        // 归属判定：胜者记录必须属于本 slot 的引擎（或未记引擎的老格式）才拦；
+        // 若是**另一个引擎**的遗留记录（换引擎残留），直接覆盖并留痕 ——
+        // 那个进程抱着的是别的端口，与本 slot 的新引擎不构成竞态。
+        if let existing = recordedEntry(s), existing.pid != pid {
+            let sameLineage = (existing.engine == nil || existing.engine == s.engine)
+            if sameLineage && pidState(s, pid: existing.pid) == .ours {
+                // 整组杀（spawn 用了 SETSID，pgid == pid）：只杀 wrapper 的话，
+                // 它已经拉起的引擎子进程会被孤儿化继续抱端口
+                kill(-pid, SIGKILL)
+                kill(pid, SIGKILL)
+                _ = reapChild(pid)
+                appendEngineLog("[Splash-MLX] start race lost: pidfile already holds live pid "
+                    + "\(existing.pid) (written by a concurrent start) — our pid \(pid) terminated, "
+                    + "not recorded", for: s)
+                return "start failed: another start won the race "
+                     + "(pid \(existing.pid) already recorded for this slot)"
+            }
+            if let ee = existing.engine, ee != s.engine {
+                appendEngineLog("[Splash-MLX] overwriting pidfile entry of a different engine "
+                    + "(\(ee.rawValue) pid \(existing.pid)) — stale record from an engine switch",
+                    for: s)
+            }
         }
         // pidfile 按 slot 隔离：Chat 与 Image 各写各的文件。若仍共用一个，
         // 启动第二个引擎会把第一个的 pid 覆盖掉，那个进程就成了「菜单看不见、
@@ -4137,13 +4365,12 @@ enum Service {
         try? "\(pid)\t\(s.engine.rawValue)".write(to: s.pidURL, atomically: true, encoding: .utf8)
         // 有被忽略的非法值时，把原因也带回给调用方（CLI 直接打印、App 打印到控制台），
         // 否则用户只看到服务起来了，不会知道自己填的数没生效。合法配置下输出与以前逐字节一致。
-        if activeEngine == .mfluxible, !cfg.mfluxible.rejectedMlxLimits.isEmpty {
+        if s.engine == .mfluxible, !cfg.mfluxible.rejectedMlxLimits.isEmpty {
             let ignored = cfg.mfluxible.rejectedMlxLimits
                 .map { "\($0.field)=\($0.value)" }.joined(separator: ", ")
             return "started pid=\(pid) (ignored invalid: \(ignored) — engine defaults used)"
         }
         return "started pid=\(pid)"
-        }
     }
 
     /// 启动当前激活页签的引擎（便捷重载，语义与改造前一致）
@@ -4226,12 +4453,21 @@ enum Service {
     /// 但同时让 `waitpid` 一律返回 `ECHILD`，`hasExited()` 里"判自己子进程死没死"
     /// 的逻辑会全面失效，每次停引擎都要死等满窗口（Splash 16s）。
     /// 用显式收割换那点收益不值得。
+    /// slots 由调用方在主线程取好传入（与 refresh() 同一纪律）：
+    /// 后台队列上读全局 activeConfig 会与主线程的 applyTab 交错。
     @discardableResult
-    static func reapAllChildren() -> Int {
+    static func reapAllChildren(slots: [EngineSlot]) -> Int {
         var n = 0
-        for s in [slot(activeConfig, .chat), slot(activeConfig, .image)] {
-            if let p = recordedPID(s), reapChild(p) { n += 1 }
+        var candidates = Set<pid_t>()
+        for s in slots {
+            if let p = recordedPID(s) { candidates.insert(p) }
+            // P2-8：收割名单补端口扫描 —— pidfile 丢失（被误删 / 竞态覆盖 / 老版本残留）
+            // 的引擎仍会在端口上留下痕迹；它若已崩溃变成僵尸，只有父进程能收，
+            // 而 pidfile 那条路已经找不到它了。lsof 是 spawn（~0.1–0.3s），
+            // 所以本函数只能从后台队列调（见 tick 的派发）。
+            candidates.formUnion(pidsOnPort(s))
         }
+        for p in candidates where reapChild(p) { n += 1 }
         return n
     }
 
@@ -4274,10 +4510,23 @@ enum Service {
             // 真在跑的服务（哪怕 pidfile 被弄丢了）照样会被端口清理收掉。
             let st = pidState(s, pid: pid)
             if st == .ours {
-                kill(-pid, SIGTERM)          // 整组：server.py + serve-native engine
-                kill(pid, SIGTERM)
-                killed.append(pid)
-                waitExitOrKill(pid, grace: stopGraceSeconds(cfg: cfg, s))
+                // P1-3：SIGSTOP 冻结的进程在 SIGCONT 之前处理不了任何信号 ——
+                // 发 SIGTERM 再等满分档窗口（8–16s）等于白等（hasExited 对冻结
+                // 进程永远返回"还在"）。冻结进程没有可在途落盘的状态（内存也冻着），
+                // 直接 SIGKILL 无损且立即。
+                if paused(s) {
+                    kill(-pid, SIGKILL)
+                    kill(pid, SIGKILL)
+                    killed.append(pid)
+                    waitExitOrKill(pid, grace: 1.0)
+                    appendEngineLog("[Splash-MLX] stopped a paused (SIGSTOP) engine with SIGKILL "
+                        + "— no flush window applies to a frozen process", for: s)
+                } else {
+                    kill(-pid, SIGTERM)      // 整组：server.py + serve-native engine
+                    kill(pid, SIGTERM)
+                    killed.append(pid)
+                    waitExitOrKill(pid, grace: stopGraceSeconds(cfg: cfg, s))
+                }
             } else {
                 appendEngineLog("[Splash-MLX] not signalling pid \(pid) in "
                     + "\(s.pidURL.lastPathComponent): \(pidStateReason(st, pid: pid))", for: s)
@@ -4305,9 +4554,12 @@ enum Service {
             killed.append(p)
         }
         // 只等这一轮真正发过信号的进程（killed 里还可能有 pidfile 那条路的 pid，
-        // 它已经在上面 waitExitOrKill 过了，重复等只是空转 2 秒）
+        // 它已经在上面 waitExitOrKill 过了，重复等只是空转）。
+        // P2-2：等待窗口按 s.engine 分档，与 pidfile 路径对称 —— 旧写法固定 2.0s，
+        // 对 splash 这种要落盘的引擎太短（SIGTERM 后 2s 就被 SIGKILL 打断落盘），
+        // 对外部进程则与托管路径同档处理（stop 的语义就是"按这个引擎的规矩停"）。
         for p in newlySignalled {
-            waitExitOrKill(p, grace: 2.0)
+            waitExitOrKill(p, grace: stopGraceSeconds(cfg: cfg, s))
         }
         // SIGTERM 被忽略的残余：补 SIGKILL 并收尸
         for p in pidsOnPort(s) {
@@ -4317,10 +4569,18 @@ enum Service {
         }
         // 最后统一收割一次：把此前因崩溃/端口清理留下的任何僵尸都收掉。
         // 这一步不依赖 killed 列表，纯粹是"父亲该干的事"。
-        // 按 killed 列表逐个收：reapAllChildren() 是给 tick 兜底用的，
-        // 它只查 pidfile 里记着的 pid，而这里刚把 pidfile 删掉了 —— 用它会变空操作。
+        // 按 killed 列表逐个收（而不是调 reapAllChildren）：这里的 pid 是刚刚
+        // 发过信号的精确名单，直接收最可靠；reapAllChildren 是给 tick 兜底用的
+        // 宽名单扫描（pidfile + 端口），30 秒一轮，不适合停机的即时路径。
         for p in killed { _ = reapChild(p) }
-        try? FileManager.default.removeItem(at: s.pidURL)
+        // P2-1：只删**归属本 slot 引擎**的 pidfile。换引擎后旧 pidfile 可能还记着
+        // 另一个引擎的活进程（上面归属校验不过、拒绝发信号的那条路）—— 无条件删除
+        // 会抹掉那个进程唯一的在案记录，把它变成谁都看不见的孤儿。
+        // 不属于本引擎的陈旧/死 pid 记录留给下次 start 的自愈逻辑（clearStalePidFile）
+        // 按它自己的归属规则处理。
+        if pidBelongsToSlot(s) {
+            try? FileManager.default.removeItem(at: s.pidURL)
+        }
         // 端口基线随进程一起废弃：换引擎/换端口后旧基线没有意义，
         // 若新引擎复用了同一端口号，首次采样会拿出一份陈旧的 Δ 算出垃圾速率。
         cacheLock.lock()
@@ -4562,6 +4822,16 @@ struct TabState {
     /// 后台优雅停机中（SIGTERM 已发，等引擎落盘退出）。
     /// 停机窗口内该页签显示"正在停止…"并置灰启停，避免重复下发打断落盘。
     var stopping = false
+    /// 最近一次启动命令的下发时刻（P1-1）。engineExited 用它区分
+    /// 「spawn 还在途」与「spawn 后立即崩溃」；也是宽限判定的起点。
+    var lastStartAt: Date?
+    /// starting 过渡态的到期时刻（P1-1）。settleStartingStates 在
+    /// 探测到 up=true 时提前清除；超过到期时刻强制清除、恢复退出判定。
+    /// 取代旧的「固定 3 秒清除」—— 那正是加载期被误报成 exited 的根源。
+    var startingDeadline: Date?
+    /// 最近一次启动类操作的失败原因（P1-1）。旧代码所有失败返回只 print
+    /// （控制台），UI 完全无感；现在菜单以信息行呈现，下次成功启动时清除。
+    var lastError: String?
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
@@ -4571,6 +4841,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 两个页签各自的运行期状态。**双引擎并行的核心状态容器** ——
     /// 菜单可用性、状态行、KPI 全部从这里按页签取，不再读单份全局状态。
     var tabState: [Tab: TabState] = [.chat: TabState(), .image: TabState()]
+    /// 图像引擎切换后的持久提示（P1-2）：「旧引擎已停、新引擎未启动」。
+    /// 取代旧的「Restart now? 弹窗看轮询缓存运气」—— 提示常驻菜单信息行，
+    /// 直到用户在 Image 侧成功启动（recordStartResult 成功分支清除）或再次切换。
+    var imageEngineHint: String?
     /// 模型清单缓存（见 installedModels）。
     /// **按引擎分键**：双页签下一次 `buildMenu()` 要构建 Chat 与 Image 两份清单，
     /// 单份缓存会被来回冲掉、每次重建都重 spawn 探测进程。
@@ -4583,6 +4857,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func status(of tab: Tab) -> Status { tabState[tab]?.status ?? Status() }
     func isStarting(_ tab: Tab) -> Bool { tabState[tab]?.starting ?? false }
     func isStopping(_ tab: Tab) -> Bool { tabState[tab]?.stopping ?? false }
+    /// 指定页签最近一次启动类操作的失败原因（P1-1，菜单信息行呈现）
+    func lastError(_ tab: Tab) -> String? { tabState[tab]?.lastError }
 
     /// 当前激活页签的状态。菜单栏标题与图标只看这一侧（设计文档 §3.3：
     /// 两侧都显示会太长），菜单内的状态区则两侧都显示。
@@ -4595,9 +4871,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 兼容既有语义的便捷访问：激活页签是否处于启动/停机过渡态
     var starting: Bool { isStarting(activeTab) }
     var stopping: Bool { isStopping(activeTab) }
-    /// 任一页签处于停机过渡态。退出确认用它判断"SIGTERM 是否已发出"：
-    /// 只要有任意一侧在落盘，就直接 terminate 而不必再等一轮。
-    var anyStopping: Bool { Tab.allCases.contains { isStopping($0) } }
+    // 注：原先这里的 anyStopping（任一页签停机即早退）已被 P1-4 移除 ——
+    // 它会把「另一侧还在跑」的引擎留成孤儿。退出确认现在按"是否还有
+    // 在跑且没在停的一侧"决策（见 confirmQuit）。
 
     /// 指定页签的 slot（配置可能已被菜单改动，所以每次现算）
     func slotFor(_ tab: Tab) -> EngineSlot { slot(cfg, tab) }
@@ -4617,15 +4893,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// 在**指定页签的上下文**里构建一段菜单，返回后恢复全局量。
     ///
-    /// 为什么可以安全地切全局量（批次 1 的 `withSlotContext` 却警告过线程纪律）：
-    /// 菜单构建**只在主线程、同步**发生，而 `tick()` 同样只在主线程跑 —— 两者不可能
-    /// 交错；后台线程只做 `Service.status(_:)`，那已是纯 slot 实现、不读全局量。
-    /// 所以这里的切换窗口内没有任何并发读者。
+    /// 为什么可以安全地切全局量（P0-1 修订）：旧注释称「切换窗口内没有任何并发
+    /// 读者」—— 漏算了后台 start() 经 withSlotContext 对同一组全局量的翻转与读取
+    /// （那正是拼错 argv 的竞态本体）。现在本函数与 withSlotContext 共用
+    /// `Service.contextLock`：两个翻转方向的「翻转→读取→恢复」互斥
+    /// （applyTab/applyConfig 的不持锁翻转残留面见 contextLock 声明处，FINDING-2）。
+    /// 主线程等锁的只可能是「后台正在拼 argv」的短暂窗口
+    /// （serveFlags 缓存热时毫秒级；预热保温见 prewarmProbes）。
     ///
     /// 收益是决定性的：`modelItems()` / `currentModel` / 三套 `*SettingsItems()` /
     /// `engineModelsDir` / `engineLogErrPath` / `baseURL` 全部读全局量，
     /// 切上下文就能让它们逐个页签给出正确结果，无需把这些函数全部参数化重写。
     private func withTab<T>(_ tab: Tab, _ body: () -> T) -> T {
+        // P0-1：与 Service.withSlotContext 共用同一把 contextLock ——
+        // 主线程翻转全局量的窗口内，后台 start 的「翻转→拼 argv→恢复」不会与之交错。
+        // 持锁期间 body 里若有冷缓存的 flag 探测（--help spawn，~1s，每引擎仅一次），
+        // 后台生命周期操作会排队等待；主线程自身不等待（等锁的只会是后台方向）。
+        Service.contextLock.lock()
+        defer { Service.contextLock.unlock() }
         let savedTab = activeTab
         let savedEngine = activeEngine
         let savedPort = activePort
@@ -4644,8 +4929,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// 过渡态写入。**必须按页签写**：Chat 在加载模型时把全局 starting 置真，
     /// 会让 Image 的启停按钮一起置灰 —— 那正是单份状态在双引擎下的错法。
-    func setStarting(_ tab: Tab, _ v: Bool) { tabState[tab]?.starting = v }
+    ///
+    /// P1-1：置真时同时记录**下发时刻**与**宽限到期时刻**。旧实现的 starting
+    /// 由调用方在固定 3 秒后清除，而 splash 加载 ~12s、mfluxible 分钟级 ——
+    /// 加载期恰好命中 engineExited，菜单误报 "stopped (engine exited)"。
+    /// 现在 starting 的清除交给 settleStartingStates（探测到 up=true 提前清、
+    /// 超过按引擎分档的宽限上限强制清）。
+    func setStarting(_ tab: Tab, _ v: Bool) {
+        tabState[tab]?.starting = v
+        guard v else { return }
+        tabState[tab]?.lastStartAt = Date()
+        tabState[tab]?.startingDeadline =
+            Date().addingTimeInterval(startingGraceSeconds(for: slotFor(tab).engine))
+    }
     func setStopping(_ tab: Tab, _ v: Bool) { tabState[tab]?.stopping = v }
+
+    /// 写入/清除某页签的失败原因（P1-1）。有错误时同步落引擎日志 ——
+    /// 弹窗/信息行被用户错过之后仍可追溯（与 model compat 警告同一纪律）。
+    func setLastError(_ tab: Tab, _ msg: String?) {
+        tabState[tab]?.lastError = msg
+        if let msg = msg {
+            appendEngineLog("[Splash-MLX] \(msg)", for: slotFor(tab))
+        }
+    }
+
+    /// starting 过渡态的按引擎宽限上限（秒，P1-1）。
+    /// 取值按各引擎实测加载时长放宽：splash 加载 ~12s（首次加载模型更久，给到 90s）；
+    /// sd.cpp 同步加载实体权重 180s；mfluxible 首次下载 + 量化是分钟级 600s。
+    /// 到期强制清除后退出判定恢复 —— 若进程还活着但 HTTP 始终不通，
+    /// 按 "stopped (engine exited)" 如实报告（splash 两层结构里 wrapper 活着、
+    /// 内层引擎已死的形态只能靠这个上限兜出来）。
+    private func startingGraceSeconds(for engine: Engine) -> TimeInterval {
+        switch engine {
+        case .splash:    return 90
+        case .sdcpp:     return 180
+        case .mfluxible: return 600
+        }
+    }
+
+    /// 结算 starting 过渡态（P1-1）：refresh() 在后台把两个 slot 的 status 写回
+    /// 主线程后调用。探测到 up=true → 加载完成立即清除；超过宽限上限 → 强制清除。
+    /// 只在主线程调用（与 TabState 的读写纪律一致）。
+    private func settleStartingStates() {
+        let now = Date()
+        for tab in Tab.allCases {
+            guard isStarting(tab) else { continue }
+            if status(of: tab).up { setStarting(tab, false); continue }
+            if let d = tabState[tab]?.startingDeadline, now >= d { setStarting(tab, false) }
+        }
+    }
+
+    /// 启动类操作（start/restart/takeover）返回值的统一处理（P1-1 的核心）：
+    /// 成功 → 清除旧错误，starting 留给 settleStartingStates 按 up/宽限结算；
+    /// 失败 → 立即清除 starting（确定没在加载了，不能再显示 "loading…"），
+    ///        并把原因写入 lastError 供菜单信息行呈现。
+    /// 旧代码所有失败返回只 print 到控制台，UI 完全无感 —— 用户点 Start，
+    /// 菜单显示 3 秒 "loading model…" 然后翻成 "stopped"，不知道发生了什么。
+    private func recordStartResult(_ tab: Tab, _ msg: String) {
+        if msg.hasPrefix("started pid=") {
+            setLastError(tab, nil)
+            // P1-1 补丁：**重新装上** starting 过渡态（刷新 lastStartAt/deadline）。
+            // takeOver 这类「先停后启」的操作里，停机阶段缓存还留着外部进程的
+            // up=true，settleStartingStates 会把下发时装的 starting 提前清掉；
+            // 不重新装上的话，我们的引擎刚 spawn、正进入加载期，engineExited
+            // 就会因为 starting=false && managed && !up 误报 "engine exited"
+            // —— 正是 P1-1 要修的形态。成功路径下引擎必然在加载，重挂是无害且必要的。
+            setStarting(tab, true)
+            // 启动成功 → 图像引擎切换的持久提示使命完成（引擎已经起来了）
+            if tab == .image { imageEngineHint = nil }
+        } else {
+            setStarting(tab, false)
+            setLastError(tab, msg)
+        }
+        rebuildMenu()
+    }
 
     /// 从菜单项取它归属的页签。
     ///
@@ -4683,6 +5040,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // MARK: 生命周期
 
     func applicationDidFinishLaunching(_ aNotification: Notification) {
+        // P2-8：单实例守卫。双开 App = 双份 timer 抢同一组 pidfile/端口：
+        // 互相覆盖对方的 pid 记录、重复 spawn、菜单栏出现两个图标，
+        // 而两份 tabState 对同一进程的真实状态各说一套。
+        // NSRunningApplication 按 bundleIdentifier 匹配是唯一可靠判据
+        // （比对可执行路径会被「同一份 App 的不同拷贝路径」骗过）。
+        // 放到最前面：第二个实例什么都不建（无状态栏项、无 timer），直接退出。
+        if let bid = Bundle.main.bundleIdentifier {
+            let current = NSRunningApplication.current
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                .filter { $0.processIdentifier != current.processIdentifier && !$0.isTerminated }
+            if let other = others.first {
+                appendEngineLog("[Splash-MLX] second instance detected (pid \(other.processIdentifier)) "
+                    + "— this process is exiting to avoid fighting over pidfiles/ports")
+                exit(0)
+            }
+        }
         // `.accessory` = 只在菜单栏驻留，不进 Dock、不进 Cmd+Tab。
         // 与 Info.plist 的 LSUIElement=true 保持一致（两者必须同向，否则以代码为准会出现
         // "改了 plist 却不生效"的困惑）。本项目自首个提交起就是这个形态。
@@ -4701,6 +5074,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         applyConfig(cfg)          // 必须在任何 Service 探测之前，否则会探到默认端口
 
+        // P0-1 配套：启动即预热探测缓存（后台）。serveFlags 缓存就绪后，用户尽早
+        // 点 Start 时 start() 的 contextLock 持锁窗口（拼 argv）也是纯内存操作，
+        // 不会让主线程 buildMenu 等锁。refresh() 每轮还会再预热（覆盖升级失效）。
+        let cfgPre = cfg
+        Service.dispatchLifecycle {
+            Service.prewarmProbes(cfg: cfgPre)
+        }
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
         rebuildMenu()
@@ -4711,14 +5092,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 不在这批改动范围内（且两个都自动起会一次性吃掉几十 GB 内存，风险更高）。
         let bootTab = cfg.activeTab
         let bootSlot = slotFor(bootTab)
-        if cfg.autoStartOnLaunch && !Service.managed(bootSlot) && !Service.status(bootSlot).up {
+        // P2-4：去掉了主线程同步 HTTP 探测（`!Service.status(bootSlot).up`，最长 2.5s，
+        // 拖慢菜单栏出现）。托管判定 managed 是纯系统调用（pidfile + sysctl），保留；
+        // 「端口是否被外部进程占着」改由 Service.start 内部的端口检查判定
+        // （跑在生命周期串行队列上），被占时它返回 "refusing to start…"，
+        // 经 P1-1 的错误呈现路径如实显示 —— 比旧版「静默跳过」更诚实。
+        if cfg.autoStartOnLaunch && !Service.managed(bootSlot) {
             setStarting(bootTab, true)
             let cfgNow = cfg
-            DispatchQueue.global().async { [weak self] in
-                _ = Service.start(cfg: cfgNow, bootSlot)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                    self?.setStarting(bootTab, false)
-                    self?.refresh()
+            // P0-1：派发到生命周期串行队列（不再走并发队列）
+            Service.dispatchLifecycle { [weak self] in
+                guard let self = self else { return }
+                let msg = Service.start(cfg: cfgNow, bootSlot)
+                print("[Splash-MLX] [boot] \(msg)")
+                DispatchQueue.main.async {
+                    // P1-1：启动结果进 UI（失败 → lastError 信息行；成功 → starting
+                    // 由 settleStartingStates 按 up/宽限结算，不再固定 3 秒清除）
+                    self.recordStartResult(bootTab, msg)
+                    self.refresh()
                 }
             }
             rebuildMenu()
@@ -4730,7 +5121,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         RunLoop.main.add(timer!, forMode: .common)
     }
 
-    func applicationWillTerminate(_ aNotification: Notification) { timer?.invalidate() }
+    func applicationWillTerminate(_ aNotification: Notification) {
+        timer?.invalidate()
+        // P2-6 退出兜底：优雅退出路径（osascript quit / 注销 / 关机等）也要给托管
+        // 引擎发 SIGTERM，否则 mfluxible / sd-server 没有 splash 那种引擎侧
+        // parent-death 看门狗，会被 launchd 收养、继续抱着几十 GB 内存和端口。
+        //
+        // 只发信号、**不等待**（毫秒级返回）：引擎是 setsid 独立会话，SIGTERM 送达
+        // 后由它自己走完落盘窗口退出，不需要 App 陪跑 —— 在这里阻塞等待会被系统
+        // 的退出时限强杀，反而制造更糟的孤儿。菜单 Quit 路径（confirmQuit →
+        // stopAllEngines）早已按分档窗口优雅停过，这里只补其它优雅退出路径的漏。
+        //
+        // 停机中页签的处理按引擎区分：
+        // · splash 的落盘窗口对补发信号最敏感（重复下发会打断 SSD 缓存写入），
+        //   且它有引擎侧 parent-death 看门狗（SPLASH_APP_PID）兜底 → 跳过；
+        // · mfluxible / sd-server 没有引擎侧看门狗（正是 P2-6 要补的缺口），
+        //   重复 SIGTERM 对它们无害（无 SSD 落盘语义）→ 无论是否停机中都发。
+        //   否则「停机操作已排队、还没轮到执行」的窄窗口里（用户秒退），
+        //   它们会被留成孤儿。
+        // 残留缺口：App 崩溃 / SIGKILL 时本函数不会执行 —— 那条路只有引擎侧
+        // 看门狗（SPLASH_APP_PID / SPLASHMLX_APP_PID 契约）能兜，见审计回报。
+        for t in Tab.allCases {
+            let s = slotFor(t)
+            if s.engine == .splash && isStopping(t) { continue }
+            guard Service.pidBelongsToSlot(s), let pid = Service.recordedPID(s),
+                  Service.pidState(s, pid: pid) == .ours else { continue }
+            kill(-pid, SIGTERM)   // 整组：server.py + serve-native / uvicorn / sd-server
+            kill(pid, SIGTERM)
+        }
+    }
 
     /// 状态探测放到后台：curl 最长可能阻塞 2 秒，放主线程会让菜单卡顿
     private var lastPollAt = Date.distantPast
@@ -4771,9 +5190,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 收割僵尸：引擎崩溃退出的路径没有 stop() 参与，只有这里兜。
         // 30 秒一次足够 —— 僵尸只占一个 pid 槽位、不占内存，不是需要秒级响应的东西，
         // 而 waitpid 是纯系统调用（微秒级），调再勤也不至于有成本。
+        // P2-8：收割名单现在含端口扫描（要 spawn lsof），移到后台队列 ——
+        // slots 在主线程取好值再派发（与 refresh() 同一纪律）。
         if now.timeIntervalSince(lastReapAt) >= 30.0 {
             lastReapAt = now
-            Service.reapAllChildren()
+            let slots = Tab.allCases.map { slotFor($0) }
+            DispatchQueue.global(qos: .utility).async {
+                Service.reapAllChildren(slots: slots)
+            }
         }
         // 空闲轮询从 5 秒收紧到 1 秒（与 tick 同频）。
         // 根因：Splash 推理全在 GPU 上，生成期间进程 CPU 几乎不涨（实测 0.1%），
@@ -4846,10 +5270,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let stC = Service.status(sChat)
             let stI = Service.status(sImage)
+            // P2-5 + P0-1 配套：探测预热（版本 + serveFlags）全部在后台做 ——
+            // lsof / --version / --help 都是 spawn（0.1–1s 级），主线程只读缓存
+            // （peek* / contextLock 持锁窗口内的 argv 拼装依赖它保温）。
+            // 自带缓存，后续 refresh 都是命中（热态成本只剩指纹检查）。
+            Service.prewarmProbes(cfg: cfgNow)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.tabState[.chat]?.status = stC
                 self.tabState[.image]?.status = stI
+                self.settleStartingStates()   // P1-1：status 写回后结算 starting 过渡态
                 self.updateOpenMenuValues()   // 已展开的菜单是旧对象，必须原地改
                 self.rebuildMenu()
             }
@@ -4917,13 +5347,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             menu.addItem(install)
         }
         // 版本漂移告警：任一侧 running ≠ installed 都提示（哪一侧写清楚）
+        // P2-5：主线程只读版本缓存（peek* 不 spawn）—— lsof / --version 要 0.1–1s，
+        // 绝不能出现在每秒重建的菜单构建里；预热由 refresh() 的后台闭包负责。
+        // 首轮缓存未就绪时这一行暂时缺席，下一轮（1–5s 后）自然出现。
+        // CLI（--dump-menu）是一次性进程、没有预热，退回同步探测保证诊断输出完整。
         for tab in Tab.allCases {
             let s = slotFor(tab)
-            if let r = Service.runningVersion(s), let i = Service.installedVersion(s), r != i {
+            let r = Service.peekRunningVersion(s) ?? (cliMode ? Service.runningVersion(s) : nil)
+            let i = Service.peekInstalledVersion(s) ?? (cliMode ? Service.installedVersion(s) : nil)
+            if let r = r, let i = i, r != i {
                 menu.addItem(disabled("⚠️ \(tab.displayName): running \(r) ≠ installed \(i) — restart to switch"))
             }
         }
-        // 外部进程占端口 / 过渡态：按页签分别提示，不再混成一行
+        // 外部进程占端口 / 过渡态 / 失败原因：按页签分别提示，不再混成一行
         for tab in Tab.allCases {
             let snap = snapshot(for: tab)
             let label = tab.displayName
@@ -4942,6 +5378,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 }
                 menu.addItem(disabled("⏳ \(label): \(detail)"))
             }
+            // P1-1：启动失败原因呈现。旧代码 start 失败只 print（控制台），
+            // UI 无感；现在以信息行常驻，直到下次成功启动 / 新的操作下发。
+            if let err = lastError(tab) {
+                menu.addItem(disabled("⚠️ \(label): \(err)"))
+            }
+        }
+        // P1-2：图像引擎切换后的持久提示（旧引擎已停、新引擎待启动）
+        if let hint = imageEngineHint {
+            menu.addItem(disabled("ℹ️ Image: \(hint)"))
         }
         menu.addItem(.separator())
 
@@ -5227,8 +5672,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     ///
     /// 唯一的例外是 App 自己正在启动流程中（isStarting）：首次加载要下权重 + 写量化缓存，
     /// 端口还没绑、/health 也不通，但那确实是在启动，不能误判成已挂。
+    ///
+    /// P1-1 重构：旧判据 `!isStarting && !up && managed` 配合「固定 3s 清除 starting」，
+    /// 在 splash（~12s）/ mfluxible（分钟级）的加载期恰好命中 —— 菜单误报
+    /// "stopped (engine exited)"。现在 starting 的存续期由 settleStartingStates 按
+    /// up/宽限上限结算，这里再补一个「spawn 后立即崩溃」的早判：
+    /// start() 在 spawn 成功后立即写 pidfile，所以下发 kSpawnInFlightSeconds 之后
+    /// pidfile 仍无存活进程，只能是失败，不必等满整个加载窗口才报。
     private func engineExited(for tab: Tab) -> Bool {
-        !isStarting(tab) && !status(of: tab).up && Service.managed(slotFor(tab))
+        let s = slotFor(tab)
+        guard !status(of: tab).up else { return false }
+        if isStarting(tab) {
+            // spawn 还在途（探测/拼参数/spawn 本身要几秒）：判不了，先不报
+            if let t = tabState[tab]?.lastStartAt,
+               Date().timeIntervalSince(t) < kSpawnInFlightSeconds {
+                return false
+            }
+            // 在途窗口已过：pidfile 无存活进程 = spawn 失败或立即崩溃（如实报）；
+            // 有存活进程 = 仍在加载（宽限上限内不误判 —— 这正是 P1-1 修的点）
+            return !Service.managed(s)
+        }
+        return Service.managed(s)
     }
 
     /// 参数化为「指定页签」：双引擎并行后菜单要同时显示两侧状态，而菜单栏图标
@@ -5326,9 +5790,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 状态行用的版本号：跑着就显示实际在跑的版本，否则显示已安装版本。
     /// 按 slot 取（`runningVersion(_:)` / `installedVersion(_:)` 都是纯 slot 实现，
     /// 不碰全局量），所以主线程读它是安全的。
+    ///
+    /// P2-5：状态行随每次 rebuildMenu 重建（1–5s 一次），带 spawn 的版本探测
+    /// 缓存未命中时会在**主线程**跑 lsof / --version（0.1–1s）—— 改为只读缓存
+    /// （peek*），预热交给 refresh() 的后台闭包；读不到就先显示 "?"，下一轮补上。
+    /// CLI（--dump-menu）没有预热，退回同步探测。
     private func runVersionForStatusLine(_ tab: Tab) -> String {
         let s = slotFor(tab)
-        return Service.runningVersion(s) ?? Service.installedVersion(s) ?? "?"
+        if let v = Service.peekRunningVersion(s) { return v }
+        if let v = Service.peekInstalledVersion(s) { return v }
+        if cliMode { return Service.runningVersion(s) ?? Service.installedVersion(s) ?? "?" }
+        return "?"
     }
 
     /// 菜单栏图标：只反映**当前激活页签**（两个都塞进 18px 图标没有意义）。
@@ -6521,7 +6993,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 停机中忽略切换（启停已置灰，这里是第二道保险）
         guard !isStopping(.chat) else { return }
         let s = slotFor(.chat)
-        let needStop = Service.managed(s) || Service.status(s).up
+        // P2-4：用 tabState 缓存替代同步 HTTP 探测（最长 2.5s 冻在主线程）。
+        // 缓存最多滞后一轮轮询（1–5s）：若旧服务恰好在窗口内刚起来，这里会漏判
+        // needStop —— 但 Chat 侧只有 splash 一个引擎（见 engineItems），切换本身
+        // 近乎不可达，残留风险可接受；managed 判定仍是实时系统调用。
+        let needStop = Service.managed(s) || status(of: .chat).up
         // 停机可能等落盘窗口（最长 16s，见 stopGraceSeconds），不能卡主线程 ——
         // **配置必须等旧服务停完再改**：否则等待期间 applyTab/端口探测/
         // 状态栏会提前切到新引擎，菜单显示与实际在跑的进程错乱。
@@ -6530,11 +7006,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             setStopping(.chat, true)
             rebuildMenu()
             let cfgOld = cfg
-            DispatchQueue.global().async { [weak self] in
+            // P0-1：派发到生命周期串行队列
+            Service.dispatchLifecycle { [weak self] in
+                guard let self = self else { return }
                 let msg = Service.stop(cfg: cfgOld, s)
                 print("[Splash-MLX] [Chat] engine switch: \(msg)")
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
+                    // 外层已 weak→strong 解包，这里直接引用（再 guard 会因非 Optional 报错）
                     self.setStopping(.chat, false)
                     self.applyEngineSelection(e, .chat)
                     self.invalidateModelList()
@@ -7009,15 +7487,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh() }
             return
         }
+        // P1-6：与 MenuPolicy.canStart 同源的重入断言。菜单已置灰，但 selector
+        // 仍可能经其它路径触发（快捷键 / 离线构建的旧菜单），这里是第二道保险；
+        // 旧版零 guard，连点会重复下发。不合法时把原因呈现给用户，不静默 return。
+        guard policy(for: tab).canStart else {
+            let why: String
+            if isStarting(tab)            { why = "already starting (loading model…)" }
+            else if isStopping(tab)       { why = "engine is stopping, try again shortly" }
+            else if status(of: tab).up || Service.managed(s) { why = "service is already running" }
+            else                          { why = "cannot start in the current state" }
+            print("[Splash-MLX] [\(tab.displayName)] start rejected: \(why)")
+            setLastError(tab, "start rejected: \(why)")
+            rebuildMenu()
+            return
+        }
+        setLastError(tab, nil)   // P1-1：新操作下发即清旧错误，避免新旧信息混杂
         setStarting(tab, true)
         rebuildMenu()
         let cfgNow = cfg
-        DispatchQueue.global().async { [weak self] in
+        // P0-1：派发到生命周期串行队列（旧写法走并发队列，启停可互踩）
+        Service.dispatchLifecycle { [weak self] in
+            guard let self = self else { return }
             let msg = Service.start(cfg: cfgNow, s)
             print("[Splash-MLX] [\(tab.displayName)] \(msg)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.setStarting(tab, false)
-                self?.refresh()
+            DispatchQueue.main.async {
+                // P1-1：成功/失败都进 UI —— 失败立即撤 starting 并显示原因；
+                // 成功则 starting 由 settleStartingStates 按 up/宽限结算
+                self.recordStartResult(tab, msg)
+                self.refresh()
             }
         }
     }
@@ -7028,6 +7525,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func pauseTab(_ tab: Tab) {
         followTab(tab)
+        // P1-6：与 MenuPolicy.canPause 同源的重入断言（旧版零 guard）。
+        // 不合法时呈现原因：已暂停 / 没有可暂停的托管进程，都不再静默下发。
+        guard policy(for: tab).canPause else {
+            let why = Service.paused(slotFor(tab))
+                ? "already paused"
+                : "no running managed process to pause"
+            print("[Splash-MLX] [\(tab.displayName)] pause rejected: \(why)")
+            setLastError(tab, "pause rejected: \(why)")
+            rebuildMenu()
+            return
+        }
+        setLastError(tab, nil)   // P1-1：新操作下发即清旧错误
         print("[Splash-MLX] [\(tab.displayName)] \(Service.pause(slotFor(tab)))")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.refresh() }
     }
@@ -7039,11 +7548,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private func takeOverTab(_ tab: Tab) {
         followTab(tab)
+        // P1-6：接管只在「外部进程占着端口」时有意义（与菜单 canTakeOver 同源）。
+        // 旧版零 guard：重入时会把正在接管流程里的自己再停一遍再启一遍。
+        guard policy(for: tab).canTakeOver else {
+            let why = isStarting(tab) || isStopping(tab)
+                ? "a lifecycle operation is already in progress"
+                : "no external process is holding the port"
+            print("[Splash-MLX] [\(tab.displayName)] take-over rejected: \(why)")
+            setLastError(tab, "take-over rejected: \(why)")
+            rebuildMenu()
+            return
+        }
+        setLastError(tab, nil)   // P1-1：新操作下发即清旧错误
         let s = slotFor(tab)
         setStarting(tab, true)
         rebuildMenu()
         let cfgNow = cfg
-        DispatchQueue.global().async { [weak self] in
+        // P0-1：派发到生命周期串行队列
+        Service.dispatchLifecycle { [weak self] in
+            guard let self = self else { return }
             // 只接管本 slot 的端口：另一个引擎占着它自己的端口，绝不能被连带杀掉
             // 接管本质 = 停掉占端口的进程再启动。直接复用 stop()：它已实现
             // 整组 kill(-pid) + 按引擎分档等待(stopGraceSeconds 16/8/10s) + 收尸 + 端口兜底。
@@ -7054,9 +7577,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             print("[Splash-MLX] [\(tab.displayName)] take-over: \(stopMsg)")
             let msg = Service.start(cfg: cfgNow, s)
             print("[Splash-MLX] [\(tab.displayName)] take-over: \(msg)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.setStarting(tab, false)
-                self?.refresh()
+            DispatchQueue.main.async {
+                // P1-1：启动结果进 UI（取代旧的固定 3 秒清 starting）
+                self.recordStartResult(tab, msg)
+                self.refresh()
             }
         }
     }
@@ -7068,9 +7592,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// 里那条"pkill App 不会杀引擎子进程"的教训是同一个坑）。
     @objc func confirmQuit() {
         // 列出真正会被停掉的引擎，让用户确认前就看清影响面（可能有一个、两个或零个）
+        // P2-4：用 tabState 缓存替代同步 HTTP 探测（每 slot 最长 2.5s，两侧就是 5s，
+        // 全冻在弹窗之前）。缓存最多滞后一轮轮询（1–5s），对"列影响面"足够；
+        // managed 是纯系统调用（pidfile + sysctl），照旧实时判。
+        // BUG-1 附带：启动进行中的页签（starting）也列入 —— 否则弹窗文案说
+        // "No engine is currently running"、转头却去停一个正在启动的引擎，自相矛盾。
         let live = Tab.allCases.filter { t in
             let s = slotFor(t)
-            return Service.managed(s) || Service.status(s).up
+            return Service.managed(s) || status(of: t).up || isStarting(t)
         }
         let detail = live.isEmpty
             ? "No engine is currently running."
@@ -7091,13 +7620,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         a.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        if anyStopping {
-            // SIGTERM 已发出：引擎是独立会话进程，App 退出后它仍会自行落盘退出，
-            // 不会被连带强杀 —— 直接 terminate 即可，不必再等窗口。
-            NSApp.terminate(nil)
-            return
+        // P1-4：早退条件原来是「**任一**页签在停机」（anyStopping）——
+        // Chat 在落盘、Image 还在跑时直接 terminate，Image 就被留成孤儿
+        // （引擎是独立会话，App 退出不会连带它）。「SIGTERM 已发出、会自行落盘」
+        // 这个理由只对被停的那一侧成立。现在改成：**两侧都已停机、或都无需停**
+        // 才允许早退；只要还有「在跑且没在停」的一侧，就走 stopAllEngines 补齐。
+        // 已停机一侧会被 stopAllEngines 再停一次也无害：停机操作排在同一条
+        // 生命周期串行队列上，轮到它时前一次停机早已完成（引擎已死、pidfile 已删），
+        // 这一次只是 no-op —— 不存在"补发信号打断落盘"的并发窗口。
+        //
+        // BUG-1：判据必须把**启动过渡态（starting）**算进来。一个「已下发、正在执行」
+        // 的 start 在 spawn 完成到写 pidfile 之间（~0.4–0.6s，P2-3 的回查窗口）对
+        // managed/up 完全不可见（pidfile 未写、HTTP 未通）—— 不算上它，这里会直接
+        // terminate，lifecycleQueue 上的 start 被腰斩，已 spawn 的引擎因 setsid 存活
+        // 成孤儿（applicationWillTerminate 的兜底同样依赖 pidfile，也看不见它；
+        // mfluxible/sd-server 无引擎侧看门狗 → 无人能收）。旧版 confirmQuit 恒走
+        // stopAllEngines，其端口兜底大概率能顺手收掉刚 spawn 的引擎 —— 早退分支
+        // 引入前这个窄情形是被盖住的，属于本次修复引入的回归。
+        // 算上 starting 后：stopAllEngines 排同一条串行队列 —— start 已 spawn 完则
+        // 轮到 stop 时 pidfile 已在 → 干净停掉再 terminate；start 还没 spawn / 已失败
+        // 则 stop 是 no-op，无害。
+        let needsStop = Tab.allCases.contains { t in
+            let s = slotFor(t)
+            return !isStopping(t)
+                && (Service.managed(s) || status(of: t).up || isStarting(t))
         }
-        stopAllEngines { NSApp.terminate(nil) }
+        if needsStop {
+            stopAllEngines { NSApp.terminate(nil) }
+        } else {
+            // 两侧都已停机（SIGTERM 已发出，引擎会自行落盘退出）或都无需停
+            // （没有引擎在跑、也没有启动在进行）：直接 terminate，不必再等窗口。
+            NSApp.terminate(nil)
+        }
     }
 
     /// 停掉**两个**页签的引擎，完成后回调。
@@ -7115,7 +7669,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let cfgNow = cfg
         // 两个 slot 在主线程取好值：停机窗口可能长达 16s，期间配置不该再影响目标
         let slots = Tab.allCases.map { slot(cfgNow, $0) }
-        DispatchQueue.global().async {
+        // P0-1：派发到生命周期串行队列 —— 退出路径也要和正在进行的启停互斥，
+        // 否则「停一半」和「退出全停」并发交错，pidfile/端口的清理会互相踩。
+        Service.dispatchLifecycle {
             // 顺序停：先 Chat 再 Image。两侧各自走完整落盘窗口，互不干扰
             // （pidfile 与端口都是 per-slot 的）。
             for s in slots {
@@ -7146,15 +7702,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 优雅停机窗口按引擎分档（Splash 16s / mfluxible 8s / sd.cpp 10s），轮询提前退出；
         // 全程后台队列 + "正在停止…"过渡态，主线程不阻塞。
         guard !isStopping(tab) else { return }   // 落盘窗口内重复下发会打断写入
+        setLastError(tab, nil)   // P1-1：新操作下发即清旧错误
         setStopping(tab, true)
         rebuildMenu()
         let cfgNow = cfg
-        DispatchQueue.global().async { [weak self] in
+        // P0-1：派发到生命周期串行队列
+        Service.dispatchLifecycle { [weak self] in
+            guard let self = self else { return }
             let msg = Service.stop(cfg: cfgNow, s)
             print("[Splash-MLX] [\(tab.displayName)] \(msg)")
             DispatchQueue.main.async {
-                self?.setStopping(tab, false)
-                self?.refresh()
+                self.setStopping(tab, false)
+                self.refresh()
             }
         }
     }
@@ -7169,27 +7728,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         followTab(tab)
         // 两阶段过渡态：先"正在停止…"（落盘窗口最长 16s），停完再"loading model…"。
         // 全程后台队列，主线程不阻塞；CLI 仍走 Service.restart 的同步合并路径。
-        // 停机中收到重启请求（如改参数后的 askRestart）：不打断落盘，停完后用户再启。
-        guard !isStopping(tab) else { refresh(); return }
+        //
+        // P1-6：停机中收到重启请求（如改参数后的 askRestart）旧版**静默丢弃**
+        // （只 refresh），用户以为点了没反应。现在把原因写进 lastError 信息行；
+        // 不打断落盘的语义保持不变。
+        guard !isStopping(tab) else {
+            print("[Splash-MLX] [\(tab.displayName)] restart rejected: engine is stopping")
+            setLastError(tab, "restart rejected: engine is stopping, try again after it finishes")
+            rebuildMenu()
+            return
+        }
+        // 注意这里**不加** canRestart 断言：askRestart 弹窗前刚做过新鲜探测
+        // （managed/up 才弹），若重启目标恰好在弹窗期间退出，canRestart（读缓存）
+        // 可能误判成 false —— 而「停一个已死的引擎再启动」恰恰是正确行为。
+        // 菜单置灰已由 canRestart 承担，这里只拦「停机中」这一种危险重入。
+        setLastError(tab, nil)   // P1-1：新操作下发即清旧错误
         setStopping(tab, true)
         rebuildMenu()
         let cfgNow = cfg
         // 同一个 slot 贯穿"停→启"两阶段：中途切页签不该把重启打到另一个引擎上
         let s = slot(cfgNow, tab)
-        DispatchQueue.global().async { [weak self] in
+        // P0-1：派发到生命周期串行队列
+        Service.dispatchLifecycle { [weak self] in
+            guard let self = self else { return }
             let stopMsg = Service.stop(cfg: cfgNow, s)
             print("[Splash-MLX] [\(tab.displayName)] restart: \(stopMsg)")
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                // 外层已 weak→strong 解包，这里直接引用
                 self.setStopping(tab, false)
                 self.setStarting(tab, true)
                 self.rebuildMenu()
             }
             let msg = Service.start(cfg: cfgNow, s)
             print("[Splash-MLX] [\(tab.displayName)] \(msg)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                self?.setStarting(tab, false)
-                self?.refresh()
+            DispatchQueue.main.async {
+                // P1-1：启动结果进 UI（取代旧的固定 3 秒清 starting）
+                self.recordStartResult(tab, msg)
+                self.refresh()
             }
         }
     }
@@ -7403,23 +7978,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // 新 pidfile），askRestart 的 guard 探不到旧服务，连重启弹窗都不弹，旧进程
         // 就偷偷残留了（实测 2026-12-08：sdcpp 在 1234 跑着，切到 mfluxible 后没被杀）。
         //
-        // 所以这里显式按旧 cfg.imageEngine 构造旧 slot 并同步停掉，再往下走统一的
-        // cfg.save() + askRestart。askRestart 此时对新 slot 探不到服务会直接 return，
-        // 正是我们要的 —— 旧引擎已停，新引擎本就该由用户按需启动。
+        // 所以这里显式按旧 cfg.imageEngine 构造旧 slot 并停掉它。
+        // P1-2 修订：停机改为**后台**执行（旧版主线程同步 stop 冻结 8–12s），
+        // 停完在回调里才改配置 + 落菜单常驻提示（imageEngineHint），不再走
+        // 下面统一的 cfg.save() + askRestart —— 旧引擎已停，新引擎由用户按需启动。
         case kTagImageEngineMflux, kTagImageEngineSdcpp:
+            let newEngine: Engine = (v == "sdcpp") ? .sdcpp : .mfluxible
             let oldEngine = cfg.imageEngine
-            if oldEngine != (v == "sdcpp" ? Engine.sdcpp : .mfluxible) {
-                let oldSlot = EngineSlot(
-                    tab: .image,
-                    engine: oldEngine,
-                    port: oldEngine == .sdcpp
-                        ? (cfg.sdcpp.port.isEmpty ? Engine.sdcpp.defaultPort : cfg.sdcpp.port)
-                        : (cfg.mfluxible.port.isEmpty ? Engine.mfluxible.defaultPort : cfg.mfluxible.port),
-                    modelDirOverride: oldEngine == .sdcpp ? cfg.sdcpp.modelPath : "")
-                let msg = Service.stop(cfg: cfg, oldSlot)
-                print("[Splash-MLX] image engine switch: stopped old \(oldEngine.rawValue) — \(msg)")
+            guard oldEngine != newEngine else {
+                // 同一引擎：没有切换发生，仍走下面统一的 save/askRestart
+                // （其它参数的改动也经由这条尾路，语义不变）
+                break
             }
-            cfg.imageEngine = (v == "sdcpp") ? .sdcpp : .mfluxible
+            // P1-2：旧实现在主线程上做了两件错事 ——
+            // ① 同步调 Service.stop（图像引擎落盘窗口 8–12s，整个菜单栏冻结，
+            //    用户看到的就是"点了没反应"）；
+            // ② 停完后"Restart now?" 弹不弹取决于冻结期间没能更新的轮询缓存，
+            //    纯看运气。
+            // 现在改走 pickEngine 同款的后台 + 过渡态路径，且语义定死：
+            // **只停旧引擎、不自动起新引擎**（与原行为一致，最小改动），
+            // 但提示从"弹窗看运气"换成菜单常驻信息行（imageEngineHint），
+            // 用户明确知道要手动 Start。
+            let oldSlot = EngineSlot(
+                tab: .image,
+                engine: oldEngine,
+                port: oldEngine == .sdcpp
+                    ? (cfg.sdcpp.port.isEmpty ? Engine.sdcpp.defaultPort : cfg.sdcpp.port)
+                    : (cfg.mfluxible.port.isEmpty ? Engine.mfluxible.defaultPort : cfg.mfluxible.port),
+                modelDirOverride: oldEngine == .sdcpp ? cfg.sdcpp.modelPath : "")
+            setStopping(.image, true)
+            rebuildMenu()
+            let cfgOld = cfg
+            // P0-1：派发到生命周期串行队列
+            Service.dispatchLifecycle { [weak self] in
+                guard let self = self else { return }
+                // 「要不要停」的判定放后台做（HTTP 探测最长 2.5s，后台可接受）：
+                // 主线程只用快速的 managed 检查；缓存 status 可能滞后一轮轮询，
+                // 漏判一个刚起来的旧引擎就会把它留成孤儿。
+                if Service.managed(oldSlot) || Service.status(oldSlot).up {
+                    let msg = Service.stop(cfg: cfgOld, oldSlot)
+                    print("[Splash-MLX] [Image] engine switch: stopped old \(oldEngine.rawValue) — \(msg)")
+                } else {
+                    print("[Splash-MLX] [Image] engine switch: old \(oldEngine.rawValue) was not running")
+                }
+                DispatchQueue.main.async {
+                    // 外层已 weak→strong 解包，这里直接引用
+                    // **配置必须等旧服务停完再改**（与 pickEngine 同一纪律）：
+                    // 否则等待期间 applyTab/端口探测/菜单会提前切到新引擎，
+                    // 与实际在跑的进程错乱。
+                    cfgOld.imageEngine = newEngine
+                    cfgOld.save()
+                    applyConfig(cfgOld)
+                    self.setStopping(.image, false)
+                    self.imageEngineHint = "engine switched to \(newEngine.displayName) — press Start to launch it"
+                    self.invalidateModelList()
+                    self.refresh()
+                }
+            }
+            // 不走下面统一的 cfg.save()/askRestart —— 切换与提示已在后台回调里完成
+            return
         default: return
         }
         cfg.save()
@@ -8441,12 +9058,15 @@ func runCLI(_ argv: [String]) -> Bool {
         dump(true,  "autoenablesItems = true (AppKit overrides isEnabled)")
     case "--takeover":
         let s = slot(cfg, selectedTab)
-        let killed = Service.pidsOnPort(s)
-        for p in killed { kill(p, SIGTERM) }
-        Thread.sleep(forTimeInterval: 1.5)
-        for p in Service.pidsOnPort(s) { kill(p, SIGKILL) }
-        try? FileManager.default.removeItem(at: s.pidURL)
-        print("killed external process(es) [\(killed.map(String.init).joined(separator: ","))]")
+        // P1-5：复用 Service.stop + Service.start（takeOverTab 是同一模板）。
+        // 旧写法手写 kill 单 pid + sleep 1.5 + SIGKILL，有两个实打实的坑：
+        // ① 单 pid 打不到整个进程组 —— splash 的 serve-native 子进程零信号，
+        //    被孤儿化继续抱着端口；
+        // ② 1.5s 远短于引擎落盘窗口（splash 最长 15s），SIGKILL 会打断在途写入。
+        // stop() 已实现整组 kill(-pid) + 按引擎分档等待 + 收尸 + 端口兜底 +
+        // 归属校验（pidfile 记着别的引擎时拒绝发信号），这里一行都不必重复。
+        let stopMsg = Service.stop(cfg: cfg, s)
+        print("[\(s.tab.displayName)] takeover: \(stopMsg)")
         print("[\(s.tab.displayName)] \(Service.start(cfg: cfg, s))")
         Thread.sleep(forTimeInterval: 3)
         print("http: \(Service.status(s).up ? "ok" : "no response")")
