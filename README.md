@@ -103,7 +103,7 @@ All read-only, for when something looks wrong:
 Splash-MLX --status          # both tabs: engine, pid, state, port, model, launch args
 Splash-MLX --states          # menu state-machine truth table + live state
 Splash-MLX --models          # the four model scan roots and what each contributes
-Splash-MLX --profiles        # per-model profiles and the 9 model-bound fields
+Splash-MLX --profiles        # per-model profiles and the 10 model-bound fields
 Splash-MLX --dump-menu       # built menu with item availability
 Splash-MLX --engine-flags    # which serve flags this engine accepts
 Splash-MLX --thermal         # temperature from every available source

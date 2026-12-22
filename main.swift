@@ -837,6 +837,9 @@ private let kGatedParams: [(tag: Int, flag: String)] = [
     (kTagSplashDraftRevision,    "--draft-revision"),
     (kTagSplashWeights,          "--weights"),
     (kTagSplashCacheHistSpacing, "--cache-history-spacing"),
+    // Splash 1.9.1 新增：--expert-file-cache（外露，tag 195）。
+    // 登记在这里 = gatedSubmenu 置灰判定 / validateMenuItem 兜底 / serveArguments 过滤三处同源。
+    (kTagSplashExpertFileCache,  "--expert-file-cache"),
 ]
 
 /// mfluxible（图像引擎）专属参数。tag 从 105 起（既有最大 104，99 = kInfoTag，全局不重号）。
@@ -896,6 +899,10 @@ private let kTagSdCppVaeTiling      = 160  // --vae-tiling（VAE 空间分块，
 /// 是要表明它们不属于「某个引擎的参数」，而是「选哪个引擎」本身的动作。
 private let kTagImageEngineMflux   = 193
 private let kTagImageEngineSdcpp   = 194
+
+/// Splash 1.9.1 新增的 serve 参数（tag 195，全局不重号；193/194 是图像引擎单选，
+/// 195 未被任何段占用）。**外露**：直接决定流式专家读取是否走 macOS 文件缓存。
+private let kTagSplashExpertFileCache  = 195  // --expert-file-cache（1.9.1；off/on，默认 off）
 
 /// mfluxible 的模型清单探测脚本（Python，跑在引擎自带 venv 里）。
 ///
@@ -1430,9 +1437,11 @@ private func isDiffusionPipelinePackage(at dir: URL) -> Bool {
 /// 下都不是可服务目标 —— `RadixArk/Qwen4-35B-A3B-Dflash2` 就是实测反例。
 /// 只匹配条目**名**、绝不递归内容：`dealignai/...-GGUF` 里带一个 `dflash2` **子目录**
 /// （引擎自己搭配的草稿头就放在那儿），递归判定会把真模型误杀。
-/// 三种写法都认：家族名里的 `dflash2`、`-draft` 后缀、`draft-` / `draft_` 前缀 ——
+/// 四种写法都认：家族名里的 `dflash2`、`-draft` 后缀、`draft-` / `draft_` 前缀、
+/// Muse Glimmer 家族的 `-assistant` 草稿头 ——
 /// 前缀**必须带分隔符**，否则 `draftsman-model` / `drafting` / `drafter-x` 这类合法模型
-/// 会被误杀（`draft-qwen-1b` 仍拦住）。判定集中在 `isDraftHeadEntryName`。
+/// 会被误杀（`draft-qwen-1b` 仍拦住）；`-assistant` 也要与 `muse-glimmer` 族名合取，
+/// 理由见 `isDraftHeadEntryName`。判定集中在 `isDraftHeadEntryName`。
 ///
 /// **HF 缓存的调用纪律**：对 `models--<owner>--<name>` **容器目录**不要整体调本函数 ——
 /// 容器名会命中规则②的 `models--` 前缀判定（整份缓存列表被清空，QA 已实证），容器自身
@@ -1501,15 +1510,25 @@ private func isServableSplashPackage(at dir: URL, entryName: String) -> Bool {
 /// `isServableSplashPackage`（会命中 `models--` 前缀规则误杀），但**名字**恰恰是容器
 /// 目录唯一能提供的可靠证据，所以单独复用它。
 ///
-/// 三种写法都要认：家族名里的 `dflash2`、`-draft` 精确后缀、`draft-` / `draft_` 前缀。
+/// 四种写法都要认：家族名里的 `dflash2`、`-draft` 精确后缀、`draft-` / `draft_` 前缀，
+/// 以及 Muse Glimmer 家族的 `-assistant` 草稿头（`Muse-Glimmer-1.5-30B-assistant`）。
 /// 前缀必须带分隔符：`draftsman-model` / `drafting` / `drafter-x` 都是合法模型名，裸
 /// `hasPrefix("draft")` 会把它们误杀（`draft-qwen-1b` 仍被拦住）。反向也一样 ——
 /// `-draft` 用精确后缀匹配，`something-drafter` 不受影响。
+///
+/// **`-assistant` 为什么与 `muse-glimmer` 家族合取**：`-draft` 这个后缀只可能落在草稿头上，
+/// 但 `-assistant` 完全可能是正常 assistant 微调模型的名字 —— 裸 `hasSuffix("-assistant")`
+/// 有误杀真模型的风险，与 `draftsman` 那条是同一类教训。所以要求同时命中家族名：
+/// `Muse-Glimmer-1.5-30B-assistant` 是 Muse Glimmer 1.5 的草稿头（带 config.json +
+/// model.safetensors，会被 `isServableSplashPackage` 判成可服务包而多列一条假模型），
+/// 而它的真实模型 `meta-models/Muse-Glimmer-1.5-30B-GGUF` 不含 `-assistant` 后缀，不受影响。
+/// HF 缓存容器名 `models--meta-models--Muse-Glimmer-1.5-30B-assistant` 走 `name` 也照样命中。
 private func isDraftHeadEntryName(_ entryName: String) -> Bool {
     let lowerName = entryName.lowercased()
     if lowerName.contains("dflash2") { return true }
     if lowerName.hasSuffix("-draft") { return true }
     if lowerName.hasPrefix("draft-") || lowerName.hasPrefix("draft_") { return true }
+    if lowerName.hasSuffix("-assistant"), lowerName.contains("muse-glimmer") { return true }
     return false
 }
 
@@ -2583,7 +2602,7 @@ struct SdCppConfig: Codable {
 /// 接口报的是新模型名、实际跑的是旧模型。所以模型绑定型参数必须整组跟着模型走，
 /// 本结构就是这组参数的快照。
 ///
-/// **只收模型绑定型字段**（换模型必须跟着换的 9 项）。端口 / host / apiKey /
+/// **只收模型绑定型字段**（换模型必须跟着换的 10 项）。端口 / host / apiKey /
 /// 并发与队列 / 采样默认 / UI 偏好属于服务级或全局，跟模型无关，一律不进 profile ——
 /// 把它们也快照下来只会让「换个模型」意外改掉用户的端口和鉴权。
 struct ModelProfile: Codable {
@@ -2605,6 +2624,12 @@ struct ModelProfile: Codable {
     var expertMemory: String = ""
     /// `--max-memory`：总内存预算
     var maxMemory: String = "auto"
+    /// `--kv-format`：KV cache 存储精度（空 = 引擎默认 int8）。
+    /// **模型绑定**：nvfp4 仅 Qwen4-35B-A3B 架构有效、q4_gs32_zpf16 仅 Muse Glimmer 1.5
+    /// 有效（其它模型传了引擎会拒绝），换模型时必须跟着换 —— 否则切到别的模型会带着
+    /// 上一个模型的专属格式起不来，所以它必须进 profile。
+    /// 老 config.json 的 profile 没有这个键 → 容错解码退回默认空串（合法 = int8）。
+    var kvFormat: String = ""
 
     init() {}
 
@@ -2622,6 +2647,7 @@ struct ModelProfile: Codable {
         pleMemory     = (try? c.decode(String.self, forKey: .pleMemory)) ?? pleMemory
         expertMemory  = (try? c.decode(String.self, forKey: .expertMemory)) ?? expertMemory
         maxMemory     = (try? c.decode(String.self, forKey: .maxMemory)) ?? maxMemory
+        kvFormat      = (try? c.decode(String.self, forKey: .kvFormat)) ?? kvFormat
     }
 }
 
@@ -2669,11 +2695,14 @@ final class Config: Codable {
     var modelDirSplash: String = ""
     /// Splash 1.0.2：服务级默认思考强度（空 = 引擎/模型模板的默认）
     var reasoningEffort: String = ""
-    /// --kv-format：KV cache 的存储精度。1.1.0 起有 int8 / bf16，1.8.0 起新增 nvfp4。
+    /// --kv-format：KV cache 的存储精度。1.1.0 起有 int8 / bf16，1.8.0 起新增 nvfp4，
+    /// 1.9.1 起新增 q4_gs32_zpf16。
     ///   - 留空 = 不传该参数，用引擎默认（int8，只有 bf16 约一半的内存）
     ///   - bf16：保真度最高，KV 内存约 int8 的两倍
     ///   - nvfp4：**仅 Qwen4-35B-A3B 架构有效**（存该模型训练时用的 4-bit KV，
     ///     内存约为 int8 的 0.58 倍）；其它模型传了引擎会报错，所以菜单标签里要写明
+    ///   - q4_gs32_zpf16：**仅 Muse Glimmer 1.5 有效**（1.9.1 新增；13 个 full-attention
+    ///     层每 token 320 字节，int8 是 528；39 个滑动窗口层与 DFlash2 草稿仍是 BF16）
     /// 值以裸字符串直传（不做枚举校验），新档位不需要改拼装代码即可生效。
     var kvFormat: String = ""
     /// Splash 1.1.0 新增：--draft-model，覆盖引擎自动选的 DFlash2 仓库/目录（空 = 自动）
@@ -2750,6 +2779,12 @@ final class Config: Codable {
     /// （随内存增长、按需归还），手动固定值反而丧失弹性 —— 所以默认留空（=auto），
     /// 这一项是"内存吃紧时给专家存储划一条硬上限"的逃生口。
     var expertMemory: String = ""
+    /// --expert-file-cache（1.9.1；外露）：off / on。流式专家（streamed experts）的读取
+    /// 是否在内存压力正常时走 macOS 文件缓存。on = 这些读取留在可回收文件页里，
+    /// **不占 --max-memory 配额**（上限约等于专家文件体积）；off 为引擎默认。
+    /// 只对「解码一步要等其读取的流式专家」生效，全量驻留 RAM 的专家不受影响。
+    /// 留空 = 不传该参数 = 引擎默认 off。
+    var expertFileCache: String = ""
     /// --ple-memory（1.4.0；外露）：auto/SIZE/off。官方实测加大 PLE 缓存无收益，
     /// 内存应留给专家存储；needs="ple_table"。默认留空（=auto）。
     var pleMemory: String = ""
@@ -2910,6 +2945,8 @@ final class Config: Codable {
         activations       = (try? c.decode(String.self, forKey: .activations)) ?? activations
         verifyRows        = (try? c.decode(String.self, forKey: .verifyRows)) ?? verifyRows
         expertMemory      = (try? c.decode(String.self, forKey: .expertMemory)) ?? expertMemory
+        // Splash 1.9.1 新增：老配置缺键退回默认（空串 = 不传 flag = 引擎默认 off）
+        expertFileCache   = (try? c.decode(String.self, forKey: .expertFileCache)) ?? expertFileCache
         pleMemory         = (try? c.decode(String.self, forKey: .pleMemory)) ?? pleMemory
         sparseKvMemory    = (try? c.decode(String.self, forKey: .sparseKvMemory)) ?? sparseKvMemory
         stateFormat       = (try? c.decode(String.self, forKey: .stateFormat)) ?? stateFormat
@@ -2940,7 +2977,7 @@ final class Config: Codable {
 
     // MARK: - 模型参数档（profile）
 
-    /// 把当前这 9 个模型绑定型字段拍成一份快照。
+    /// 把当前这 10 个模型绑定型字段拍成一份快照。
     ///
     /// 与 `applyModelProfile` 严格互为逆运算 —— 两边字段集合必须完全一致，
     /// 漏一个字段的后果是「切走再切回来」时该项被另一个模型的设置污染。
@@ -2955,10 +2992,11 @@ final class Config: Codable {
         p.pleMemory     = pleMemory
         p.expertMemory  = expertMemory
         p.maxMemory     = maxMemory
+        p.kvFormat      = kvFormat
         return p
     }
 
-    /// 把一份 profile **整组**套到这 9 个字段上（逐字段覆盖，不做字段级合并）。
+    /// 把一份 profile **整组**套到这 10 个字段上（逐字段覆盖，不做字段级合并）。
     ///
     /// 刻意不合并：合并会把上一个模型的 `serveModelDir` 漏进新模型 ——
     /// 那正是本机制要消灭的错配形态（报新名字、跑旧模型）。
@@ -2972,11 +3010,13 @@ final class Config: Codable {
         pleMemory     = p.pleMemory
         expertMemory  = p.expertMemory
         maxMemory     = p.maxMemory
+        kvFormat      = p.kvFormat
     }
 
     /// 切换 Splash 模型，并套用该模型对应的参数档。
     ///
-    /// - 有 profile：9 个字段整组套上。
+    /// - 有 profile：10 个字段整组套上（含 `kvFormat` —— KV 格式是模型绑定的：nvfp4 只对
+    ///   Qwen4-35B-A3B、q4_gs32_zpf16 只对 Muse Glimmer 1.5 有效）。
     /// - 没有 profile：**清空 3 个路径字段**（`serveModelDir` / `mmproj` / `draftModel`），
     ///   性能字段保持不动。理由：路径字段是「模型是什么」的绑定物，留着上一个模型的值
     ///   会让引擎**启动成功、报新名字、实际跑旧模型**；清空后引擎退回 Hub / 已装包解析，
@@ -3009,7 +3049,7 @@ final class Config: Codable {
         return false
     }
 
-    /// 首次迁移：`profiles` 里没有当前模型时，把当前这 9 个字段的值认领为
+    /// 首次迁移：`profiles` 里没有当前模型时，把当前这 10 个字段的值认领为
     /// `profiles[model]`。
     ///
     /// **不改变任何现有行为**（除了多出一条配置项），只是把用户正在用的参数登记到
@@ -3152,6 +3192,11 @@ final class Config: Codable {
         if !activations.isEmpty, Service.flagAvailable("--activations") { a += ["--activations", activations] }
         if !verifyRows.isEmpty, Service.flagAvailable("--verify-rows") { a += ["--verify-rows", verifyRows] }
         if !expertMemory.isEmpty, Service.flagAvailable("--expert-memory") { a += ["--expert-memory", expertMemory] }
+        // Splash 1.9.1 新增：--expert-file-cache（off/on）。留空 = 不传 = 引擎默认 off；
+        // 老引擎不认识 → flagAvailable 过滤掉。
+        if !expertFileCache.isEmpty, Service.flagAvailable("--expert-file-cache") {
+            a += ["--expert-file-cache", expertFileCache]
+        }
         if !pleMemory.isEmpty, Service.flagAvailable("--ple-memory") { a += ["--ple-memory", pleMemory] }
         if !sparseKvMemory.isEmpty, Service.flagAvailable("--sparse-kv-memory") { a += ["--sparse-kv-memory", sparseKvMemory] }
         if !stateFormat.isEmpty, Service.flagAvailable("--state-format") { a += ["--state-format", stateFormat] }
@@ -6319,15 +6364,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 customLabel: "Custom… (e.g. 100K)", tag: kTagMaxContext)),
             // KV cache 存储精度。紧跟 Context：cache 占用 = context × 每 token 的 KV 字节，
             // 换 kv-format 就是在不改 context 的前提下改这块内存（/ 或换回更高保真度）。
-            // 封闭枚举（引擎 --help 只认 int8/bf16/nvfp4），故不给 free-text 入口。
-            // 留空 = 不传该参数 = 引擎默认 int8。nvfp4 是 1.8.0 新增且仅 Qwen4-35B-A3B
-            // 架构有效（其它模型传了引擎会报错），标签里已标明。
+            // 封闭枚举（引擎只认 int8/bf16/nvfp4，1.9.1 起加 q4_gs32_zpf16），故不给 free-text 入口。
+            // 留空 = 不传该参数 = 引擎默认 int8。nvfp4 是 1.8.0 新增、仅 Qwen4-35B-A3B 架构有效；
+            // q4_gs32_zpf16 是 1.9.1 新增、仅 Muse Glimmer 1.5 有效（其它模型传了引擎会拒绝），
+            // 两者标签里都已标明。
             gatedSubmenu("KV cache  --kv-format", tag: kTagKvFormat, items: choiceItems(
                 current: cfg.kvFormat,
                 options: [("", "engine default (int8)"),
                           ("int8", "int8 — half of bf16, the default"),
                           ("bf16", "bf16 — about twice int8's memory, highest fidelity"),
-                          ("nvfp4", "nvfp4 — Qwen4-35B-A3B only, the 4-bit KV it was trained with")],
+                          ("nvfp4", "nvfp4 — Qwen4-35B-A3B only, the 4-bit KV it was trained with"),
+                          ("q4_gs32_zpf16", "q4_gs32_zpf16 — Muse Glimmer 1.5 only, 4-bit KV (39% less than int8)")],
                 customLabel: "", tag: kTagKvFormat, custom: false)),
             // ── 三个「模型部件 RAM 缓存」配额（expert / ple / sparse-kv），紧跟 KV cache：
             // 这一簇讲的同一件事 —— **哪些东西留在 RAM、哪些被挤到 SSD**。
@@ -6352,6 +6399,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                     options: [("", "auto (default — elastic expert store)"),
                               ("off", "off — load every expert into RAM (no SSD streaming)")],
                     customLabel: "Custom… (e.g. 16G)", tag: kTagSplashExpertMemory)),
+            // 流式专家的读路径（Splash 1.9.1 新增 --expert-file-cache）。与上面的
+            // Expert memory 是一对：那一项决定「多少专家留在 RAM」，这一项决定
+            // 「放不下的专家从 SSD 读回来时走不走 macOS 文件缓存」。
+            // 封闭二态（off/on），故不给 free-text 入口。只对解码一步要等待的流式专家
+            // 生效（全量驻留 RAM 的专家无关），默认 off。
+            gatedSubmenu("Expert file cache  --expert-file-cache", tag: kTagSplashExpertFileCache, items:
+                [disabled("Whether reads of streamed experts (the ones a decode step waits for)"),
+                 disabled("go through the macOS file cache while memory pressure is normal."),
+                 disabled("on keeps them as reclaimable file pages outside --max-memory,"),
+                 disabled("up to about the size of the expert files. off is the engine default."),
+                 .separator()]
+                + choiceItems(
+                    current: cfg.expertFileCache,
+                    options: [("", "engine default (off)"),
+                              ("off", "off"),
+                              ("on", "on — streamed-expert reads use the macOS file cache (reclaimable)")],
+                    customLabel: "", tag: kTagSplashExpertFileCache, custom: false)),
             // PLE n-gram 表的 RAM 行缓存。官方实测：缓存从 256 MiB 加到 2 GiB
             // 命中率并没有提高（"hit as often"），而同样这些 RAM 拿去扩专家存储
             // 能让 24 GB 的机器解码快 11–23% —— 所以默认留给专家，这里只作逃生口。
@@ -7854,7 +7918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
-    /// 把当前这 9 个模型绑定型参数存成「当前模型的参数档」（`profiles` 的显式入口）。
+    /// 把当前这 10 个模型绑定型参数存成「当前模型的参数档」（`profiles` 的显式入口）。
     ///
     /// 用户改完参数后点一下，这组值就认领到当前模型名下；之后切走再切回来，
     /// 参数自动恢复（见 `Config.selectModel`）。已存在条目会被**覆盖** ——
@@ -8013,6 +8077,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         // "auto (default)" 之后 config.json 里还留着旧的手填值，重启也清不掉。
         // "off" 同样是有效档位（专家/PLE 表整份驻留 RAM），不在这里做语义判断。
         case kTagSplashExpertMemory:   cfg.expertMemory = v
+        // Splash 1.9.1 新增：--expert-file-cache（封闭二态 off/on，空串 = engine default 也有效）
+        case kTagSplashExpertFileCache: cfg.expertFileCache = v
         case kTagSplashPleMemory:      cfg.pleMemory = v
         case kTagSplashSparseKvMemory: cfg.sparseKvMemory = v
         // ── Splash 1.7.4 / 1.7.5 新增 4 项（choiceItems 的档位值，含 "Engine default" 传来的空串；
@@ -8976,7 +9042,8 @@ private func profileLine(_ p: ModelProfile) -> String {
     func q(_ s: String) -> String { s.isEmpty ? "\"\"" : s }
     return "serveModelDir=\(q(p.serveModelDir)) mmproj=\(q(p.mmproj)) draftModel=\(q(p.draftModel)) "
          + "revision=\(q(p.revision)) languageOnly=\(p.languageOnly) maxContext=\(q(p.maxContext)) "
-         + "pleMemory=\(q(p.pleMemory)) expertMemory=\(q(p.expertMemory)) maxMemory=\(q(p.maxMemory))"
+         + "pleMemory=\(q(p.pleMemory)) expertMemory=\(q(p.expertMemory)) maxMemory=\(q(p.maxMemory)) "
+         + "kvFormat=\(q(p.kvFormat))"
 }
 
 /// 终端列宽对齐：CJK 与 emoji 按 2 列算
@@ -9122,7 +9189,7 @@ func runCLI(_ argv: [String]) -> Bool {
           Splash-MLX --version-of <path>  Run the version parser against an executable path (debug)
           Splash-MLX --engine-flags  List the serve flags this engine accepts, and which get filtered (debug)
           Splash-MLX --models     List locally available Splash packages as the Model submenu sees them (debug)
-          Splash-MLX --profiles   Print the per-model launch-param profiles and the 9 model-bound fields (debug)
+          Splash-MLX --profiles   Print the per-model launch-param profiles and the 10 model-bound fields (debug)
                                   --profiles --set-model <name>  switch the model through the same code
                                   path the Model menu uses (writes config.json)
           Splash-MLX --thermal    Sample machine temperature synchronously and report each data source (debug)
@@ -9354,12 +9421,12 @@ func runCLI(_ argv: [String]) -> Bool {
     case "--profiles":
         // 调试验证用：模型参数档（profile）的完整视图。
         //
-        //   --profiles                   只读打印（不落盘）：profiles、9 个绑定字段、首次迁移判定
+        //   --profiles                   只读打印（不落盘）：profiles、10 个绑定字段、首次迁移判定
         //   --profiles --set-model <名>  走与 Model 菜单**完全相同**的 Config.selectModel
-        //                                切模型并落盘，随后打印切换后的 9 个字段
+        //                                切模型并落盘，随后打印切换后的 10 个字段
         //
         // 存在理由：这个机制的正确性无法靠"服务起来了"断言 —— 错配的形态恰恰是
-        // 「启动成功、报新名字、实际跑旧模型」。只能把内存里的 9 个字段逐个打出来比对。
+        // 「启动成功、报新名字、实际跑旧模型」。只能把内存里的 10 个字段逐个打出来比对。
         let profArgs = Array(argv.dropFirst(2)).filter { $0 != "--chat" && $0 != "--image" }
         var setModelTarget: String? = nil
         if let i = profArgs.firstIndex(of: "--set-model"), i + 1 < profArgs.count {
