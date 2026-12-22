@@ -37,6 +37,12 @@ whether or not a model is running, since it's about the Mac, not the engine.
 ## Install
 
 ```bash
+brew install --cask mmmrt/tap/splash-mlx
+```
+
+Or build from source:
+
+```bash
 git clone https://github.com/mmmrt/splash-mlx.git
 cd splash-mlx
 ./build.sh
